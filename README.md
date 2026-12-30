@@ -10,7 +10,7 @@ description, and a massless fluid electron species using a simple isothermal or 
 The Ohm's law that determines the electric field can include a resistive term to model the wave physics seen 
 in a turbulence simulation with finite resistivity.
 
-The code is written in Python and runs on both Python 2.7/3, provided that the Numpy/Scipy modules are included. 
+HYDROS requires Python 3, NumPy and SciPy. The optional plotting script also needs Matplotlib.
 You are welcome to use this code, and to adapt it to your own purposes. If you produce enhancements which may be
 useful to other members of the community, you are welcome to submit your changes to the Github repository at
 https://github.com/dtold/HYDROS. Also, if you publish results based on this code, please cite the original paper
@@ -18,9 +18,28 @@ by Told et al. (New J. Phys., 2016).
 
 ===== How to use the code =====
 
-The HYDROS code is called by running "./hydros.py \<inputfile\>", where "\<inputfile\>" is an arbitrarily named
-file modeled after the "1dscan" template shipped with the code. In the following, all parameters are described
-in detail:
+Run `python3 hydros.py 1dscan` from the repository root, or replace `1dscan` with
+your own input file. Use trusted inputs only: the reader evaluates Python expressions.
+The driver writes to `output/` in the working directory and replaces existing files
+with the same names, including the example logs. Run `python3 -m pytest -q` with
+pytest installed to exercise the solver and scans in temporary directories.
+
+HYDROS follows one root, so the initial guess matters. The example starts near the
+long-wavelength Alfvén frequency, `1/sqrt(beta)` in normalization 2. An older example
+started at 1.4, which can select a different, more strongly damped root with the
+current solver. The bundled logs are historical examples, not exact reference values.
+
+The root finder scales the frequency by the larger of one and the magnitude of the
+starting guess. It divides each row of the dispersion matrix by its Euclidean norm.
+For finite, nonzero rows this preserves the roots and the field ratios while making
+the determinant independent of row magnitudes. `DR_Solve` requires SciPy convergence,
+a row-normalized determinant magnitude at most 1e-10, and a smallest singular value
+at most 1e-10. It obtains the field ratios from the corresponding right singular vector
+and rejects a vanishing magnetic denominator. The sixth return value is the complex
+**row-normalized determinant**. Direct `DR` calls and dispersion maps still use the
+raw determinant. Neither residual by itself identifies the physical branch.
+
+===== Input parameters =====
 
 -- wavevector_mode: Determines whether kperp and kpar are used to define the wave vector (set the parameter to 1),
    or whether k (the magnitude of the wavenumber) and theta are used (set the parameter to 2).
@@ -55,16 +74,17 @@ in detail:
 -- normalization: The normalization to be used for in/output of wave numbers and frequencies. A setting of 1
    corresponds to wavenumbers normalized in d_i units and frequencies normalized to the ion cyclotron frequency.
    A setting of 2 corresponds to wavenumbers normalized in rho_i|| units (i.e. thermal gyroradius computed with
-   the parallel ion temperature) and frequencies normalized to k_|| * rho_i||. This is the setting the code uses
-   internally.
+   the parallel ion temperature) and frequencies normalized to k_|| * v_ti||. This is the setting the code uses
+   internally. With normalization 1, the starting frequency uses the parallel wavenumber at the first scan
+   point. Each output frequency uses the local parallel wavenumber. Use normalization 2 for beta scans.
 
--- scan_type: Can be set to '1d', '2d', and 'DR-map'. The first two should be self-explanatory (with the additional
-   defined in the following), and the last setting creates a complex frequency plot for the single parameter set
-   specified at the top of the input file, with no additional scanning. The parameters of the frequency scan range
-   presently have to be adjusted within the code itself. 
+-- scan_type: '1d' follows a single path. '2d' uses a rectangular grid with the first variable varying
+   fastest. Each row starts from the first root of the preceding row. 'DR-map' instead writes a raw
+   determinant map in internal units to DR2d.log for a single set of parameters. The map window and
+   resolution are set in src/scan_tools.py.
 
--- scanvar: Defined which variable is to be scanned over, and can be any of the physics parameters from the top
-   part of the input file.
+-- scanvar: Use kperp or kpar in wavevector mode 1, k or theta in mode 2, or beta, tau, Tpar_Tperp,
+   eta or the integer harmonic cap nb in either mode.
    
 -- scan_range: Defines the range of the scan in the format (start, end). The scan range variable will supercede
    the value defined for this variable in the top part of the file.
@@ -74,28 +94,46 @@ in detail:
    
 -- log: Set to 1 to use logarithmic spacing, or 0 to use linear spacing of the scan nodes.
 
--- scan_list: Can be used in lieu of scan_range, nval, log to define a fixed list of values that are to be scanned.
+-- scan_list1: Overrides scan_range and log. Set nval to the list length to use the exact values;
+   otherwise the code interpolates the list to nval points.
 
-The scanvar, scan_range, nval, log, scan_list variables for the second scan dimension operate in the same way.
+The second dimension uses scanvar2, scan_range2, nval2, log2 and scan_list2. In a 2d scan the axes are
+independent. In a 1d scan, two lists of equal length specify paired coordinates. If resampling a paired
+path, supply strictly monotone first coordinates; the second variable is interpolated as a function
+of the first.
 
--- radius: If the solver decides that the solution is too far away from the expectation in terms of frequency,
-   damping rate, amplitudes or cross phases, it will scan around the expected position to find a better solution.
-   "radius" determines the maximum radius (relative to the magnitude of the expected complex frequency).
+-- radius: After the first root, if a solve or continuity check fails, probe around the predicted
+   complex frequency and retry from the lowest-residual direction on each ring. The largest radius
+   is this fraction of the predicted frequency magnitude. Set it to zero to disable the ring search.
 
--- dev_limit: Determines how many orders of magnitude the new solution may deviate from the old solution. Applies
-   to field amplitudes and the frequency.
+-- dev_limit: Maximum change in the magnitudes of the real frequency and the two field ratios
+   between successive roots, in decades. There is no separate threshold on the damping rate.
 
--- cp_limit: Determines how much the cross phases of dBy/dBz and dn/dBz may differ between the new and old
-   solution. Units are in terms of the full 2*pi range.
+-- cp_limit: Maximum phase change of dBy/dBz and dn/dBz, as a fraction of a full turn.
+
+For nearly nonpropagating modes the real-frequency comparison is unreliable. When the new
+absolute real frequency is below 1e-3 in internal units, the tracker skips that comparison.
+If the previous value was also below 1e-3, or if its recent logarithmic slope was below -2,
+it also skips the field-ratio continuity tests. The solver convergence checks still apply.
 
 -- method: Which method to use for predicting the position of the new root. Possible choices are
    -- "default": use old solution as starting point
    -- "predict": use parabolic extrapolation to predict new root position
    -- if "-ldr" is appended to the method name, the predicted damping rate will be modified to a lower value, in
       order to prefer less damped solutions
+   -- append "-bt" last (e.g. "predict-bt" or "default-ldr-bt") to enable backtracking.
+      If the usual root search fails after a successful point, HYDROS bisects the step and retries
+      via the midpoint, to a maximum depth of three. It checks continuity at every substep. The log
+      records the retries; the result file contains only requested points, even at row boundaries.
+
+If the initial solve or any later step fails after the available retries, the driver exits with a nonzero
+status and leaves the completed part of the scan in the result file. Check the starting guess and the
+log before interpreting a partial scan.
 
 -- resultfile: Set the filename into which the results will be written. The output format is:
-   var1 & var2 & frequency & damping rate & Re(dBy/dBz) & Im(dBy/dBz) & Re(dn/dBz) & Im(dn/dBz
+   var1 & var2 & frequency & damping rate & Re(dBy/dBz) & Im(dBy/dBz) & Re(dn/dBz) & Im(dn/dBz)
+   The fourth column is the signed imaginary part of the frequency (negative for damping), despite
+   the historical "-gamma" header.
 
 -- logfile: Set the filename of the log file, into which the more verbose output of the root finding and scanning
    procedures are saved. It is recommended that this file be inspected in case of any unexpected problems. 

@@ -5,14 +5,13 @@ from __future__ import division,absolute_import,print_function,unicode_literals 
 
 #from pylab import *
 from scipy.special import wofz,jn,ive
-from scipy.optimize import fsolve,root,newton
+from scipy.optimize import root
 
-from numpy import amin,matrix,tile,linspace,repeat,empty,log10,sqrt,exp,pi
-from numpy.linalg import det,eig
+from numpy import tile,linspace,repeat,empty,sqrt,pi
+from numpy.linalg import det
 #from matplotlib.pyplot import contourf,colorbar,show
 #import matplotlib.pyplot as plt
 import numpy as np
-from sys import exit
 
 #Define plasma dispersion function (scaling factor 1j*sqrt(pi) is multiplied separately
 #for performance reasons)
@@ -30,12 +29,18 @@ def init(params,outfile_obj):
     sqrtpi1j=1j*sqrt(pi)
     warned_Bessel=0.
 
+def wavevector(params):
+    if params[0] == 2:
+        angle = params[9] * pi / 180
+        return params[10] * np.sin(angle), params[10] * np.cos(angle)
+    return params[1], params[2]
+
+
 def init_params(params,silent=False):
     global kperp,kpar,beta,tau,Tpar_Tperp,gam,eta,nb,theta,k,first
     first=True
     wavevector_mode=params[0]
-    kperp=params[1]
-    kpar=params[2]
+    kperp, kpar = wavevector(params)
     beta=params[3]
     tau=params[4]
     Tpar_Tperp=params[5]
@@ -46,8 +51,6 @@ def init_params(params,silent=False):
     theta=params[9]
     k=params[10]
     if wavevector_mode==2:
-        kpar=k*np.cos(theta*pi/180)
-        kperp=k*np.sin(theta*pi/180)
         if not silent: print('Running with k_par=%7.4g and k_perp=%7.4g.' %(kpar,kperp),file=outfile)
 
 
@@ -155,9 +158,8 @@ def get_sums_analytical(kperp, kpar, omega, Tpar_Tperp, nb):
         nsummand=calc_sums_analytical(-j, omega, kpar, kperp, znp1, znm1, zn,iveval,ivevalm1)
         totalsum+=nsummand
 
-        if any(np.isnan(totalsum)): 
-            print('WARNING: Encountered NaN in Bessel sums! Entries: ',j,omega,np.isnan(totalsum),zn,znp1,znm1,file=outfile)
-            exit()
+        if not np.all(np.isfinite(totalsum)):
+            raise FloatingPointError("Non-finite Bessel sum at omega=%s" % omega)
         #if necessary accuracy has been reached, truncate at present i
         if all(abs(psummand+nsummand)/abs(totalsum)<acc) and j>2:
 #            print ('Used %d terms in Bessel sums.' %j,file=outfile)
@@ -169,7 +171,7 @@ def get_sums_analytical(kperp, kpar, omega, Tpar_Tperp, nb):
     return list(totalsum)
 
 #new version computation using analytically evaluated vperp integrals
-def dispersion_relation_analytical(omega,beta,tau,Tpar_Tperp,kperp,kpar,gam,eta,nb,theta,k):
+def _dispersion_matrix(omega,beta,tau,Tpar_Tperp,kperp,kpar,gam,eta,nb,theta,k):
     k2=kperp**2+kpar**2
     b=0.5*kperp**2/Tpar_Tperp
     inv_kpar=1./kpar
@@ -188,85 +190,98 @@ def dispersion_relation_analytical(omega,beta,tau,Tpar_Tperp,kperp,kpar,gam,eta,
     T = -Tpar_Tperp*omega*inv_kperp**2*(summand[0]-summand[1]) + inv_kperp**2*(Tpar_Tperp-1)*(summand[2]-summand[3])
     U = -1 - 0.5*gam/tau*(2*summand[4]+Tpar_Tperp*inv_kpar*(summand[0]+summand[1]))
 
+    # Keep the unscaled matrix available to existing single-point callers.
     global mat
-    mat=[[M,N,O],[P,Q,R],[S,T,U]]
-    if det(mat)>1: print(summand[6],-summand[5],file=outfile)
-    return det(mat)
+    mat = np.array([[M, N, O], [P, Q, R], [S, T, U]])
+    return mat
 
-             
-#wrapper for analytical or numerical dispersion relation
+
+def dispersion_relation_analytical(omega,beta,tau,Tpar_Tperp,kperp,kpar,gam,eta,nb,theta,k):
+    return det(_dispersion_matrix(omega,beta,tau,Tpar_Tperp,kperp,kpar,gam,eta,nb,theta,k))
+
+
 def DR(*arg):
     return dispersion_relation_analytical(*arg)
 
-#dispersion relation evaluation used by the root finding routine
+
+def _normalized(omega):
+    """Return the row-scaled determinant and the very same matrix for the SVD."""
+    invalid = complex(np.nan, np.nan), None
+    if not np.isfinite(omega) or omega.imag < -20:
+        return invalid
+    try:
+        # Exploratory steps can overflow the plasma dispersion function.
+        with np.errstate(all='ignore'):
+            matrix = _dispersion_matrix(omega, beta, tau, Tpar_Tperp, kperp,
+                                        kpar, gam, eta, nb, theta, k)
+            norms = np.linalg.norm(matrix, axis=1)
+            if not np.all(np.isfinite(norms)) or np.any(norms == 0):
+                return invalid
+            scaled = matrix / norms[:, None]
+            return det(scaled), scaled
+    except (FloatingPointError, OverflowError, ZeroDivisionError):
+        return invalid
+
+
 def DR_RF(x):
-        #For very negative imaginary parts, sometimes NaNs in the plasma dispersion function
-        #occur. We just return 0,0 for gamma<-20, stopping the root solver. If all goes well,
-        #the outer routines should discover the discontinuity of that solution and try again 
-        #at a different point, hopefully circumventing this problem.
-        if x[1]<-20:
-            return [1e9,1e9]
-        omega=x[0]+1j*x[1]
-        out=DR(omega,beta,tau,Tpar_Tperp,kperp,kpar,gam,eta,nb,theta,k)
-        return [out.real,out.imag]
+    residual, _ = _normalized(complex(*x))
+    if not np.isfinite(residual):
+        return [1e9, 1e9]
+    return [residual.real, residual.imag]
+
+
 def DR_1d(x):
 	omega=x
 	out=DR(omega,beta,tau,Tpar_Tperp,kperp,kpar,gam,eta,nb,theta,k)
 	return out.real
 
-#Compute dispersion relation for a single point and return the determinant
-def DR_point(params,x):
-        init_params(params,True)
-        omega=x[0]+1j*x[1]
-        return abs(DR(omega,beta,tau,Tpar_Tperp,kperp,kpar,gam,eta,nb,theta,k))
+def DR_point(params, x, normalized=False):
+    """Magnitude of the raw determinant, or the scaled one for recovery probes."""
+    init_params(params, True)
+    omega = complex(*x)
+    if normalized:
+        residual, _ = _normalized(omega)
+        return abs(residual) if np.isfinite(residual) else np.inf
+    return abs(DR(omega,beta,tau,Tpar_Tperp,kperp,kpar,gam,eta,nb,theta,k))
 
-#Runs the root finder from a given start value and returns the result
-def DR_Solve(params,start):
-        init_params(params)
 
-        solt=root(DR_RF,x0=start,method='lm',tol=1e-12)
-        if solt.get('success')==False:
-            x, infodict, ier, mesg = fsolve(DR_RF, x0=start,maxfev=0,
-				            full_output=1,xtol=1e-6, epsfcn=1e-6)
-            nfev=infodict['nfev']
-        else:
-            x = solt.get('x')
-            ier=1
-            mesg=solt.get('message')
-            nfev=solt.get('nfev')
-        if ier:
-            print('Converged after', nfev, 'iterations',file=outfile)
-            print('\n RESULT:',(x[0],x[1]),'\n',file=outfile)
-            residual=DR(x[0]+1j*x[1],beta,tau,Tpar_Tperp,kperp,kpar,gam,eta,nb,theta,k)
-            print('DR residual:', residual,file=outfile)
-            if abs(residual)>1e-8: 
-                print('WARNING: Large residual, root may not be properly converged!',file=outfile)
-                return None, None, None, None, 0,residual
-                #convergence_issue+=1
-            omega_z = x[0]+1j*x[1]
-            compeigvec=None #for complex components
-            u, v = eig(mat)
-            eps=2*amin(abs(u))
-            move=abs(x[0]-start[0])+abs(x[1]-start[1]) #will be 0 if it doesn't move
+def DR_Solve(params, start):
+    """Solve for a complex frequency; the last return value is the scaled residual."""
+    init_params(params)
+    initial = np.asarray(start, dtype=float)
+    if initial.shape != (2,) or not np.all(np.isfinite(initial)):
+        raise ValueError("start must be a finite [frequency, growth rate] pair")
+    scale = max(abs(complex(*initial)), 1.)
+    solution = root(lambda x: DR_RF(x * scale), initial / scale,
+                    method='hybr', tol=1e-11)
+    omega = complex(*solution.x) * scale
+    residual, matrix = _normalized(omega)
+    failure = None, None, None, None, 0, residual
+    print("Solver:", solution.message, "evaluations:", solution.nfev, file=outfile)
+    print("Candidate:", omega, "row-normalized residual:", residual, file=outfile)
+    if not solution.success or not np.isfinite(residual) or abs(residual) > 1e-10:
+        print("Rejected: solver or normalized residual check failed", file=outfile)
+        return failure
 
-	    #
-	    # Get the eigenvectors.
-	    #
-            print('Smallest eigenvalue',eps,file=outfile)
-            By=None
-            dn=None
-            for i in range(3):
-                if abs(u[i]) < eps and eps < 1e-4:
-            	    #print ("Smallest eigenvalue and corresponding eigenvector:",file=outfile)
-            	    #print (abs(u[i]),file=outfile)
-                    compeigvec=np.array([0+1j*0,0+1j*0,0+1j*0])
-                    for j in range(3):
-                        compeigvec[j]=v[j,i]
-                    By=compeigvec[0]/compeigvec[1]
-                    dn=compeigvec[2]/compeigvec[1]
-            return x[0],x[1],By,dn,1,residual
-        else:
-            return None, None, None, None, 0,-1
+    # Last row of V^H, conjugated, is the unit right singular vector for
+    # the smallest singular value. Row scaling preserves the null space.
+    try:
+        _, singular_values, vh = np.linalg.svd(matrix)
+    except np.linalg.LinAlgError:
+        print("Could not resolve the mode polarization", file=outfile)
+        return failure
+    print("Smallest singular value:", singular_values[-1], file=outfile)
+    # A small determinant can reflect two moderately small singular values.
+    # Require the unit polarization itself to satisfy the scaled equations.
+    if singular_values[-1] > 1e-10:
+        print("Rejected: polarization residual too large", file=outfile)
+        return failure
+    by, bz, density = vh[-1].conj()
+    if abs(bz) <= 1e-14:
+        print("Cannot normalize the field ratios: dBz is too small", file=outfile)
+        return failure
+    return omega.real, omega.imag, by / bz, density / bz, 1, residual
+
 
 def PlotDR2d(params,np=(100,100),cntr=[0,-1],raxis=3.,iaxis=3.,outfilename='output.log'):
     global kperp,beta,nb,theta,first
@@ -288,6 +303,7 @@ def PlotDR2d(params,np=(100,100),cntr=[0,-1],raxis=3.,iaxis=3.,outfilename='outp
             print('Computing line ', int(i/np[0])+1, 'of', np[1],file=outfile)
             outfile.flush()
         DR2d[i] = abs(DR(omega[i],beta,tau,Tpar_Tperp,kperp,kpar,gam,eta,nb,theta,k))
+    outfile.close()
     DRout = DR2d.reshape(np[1], np[0])
 
     return omega_out,DRout

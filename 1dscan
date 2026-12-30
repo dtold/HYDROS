@@ -18,10 +18,10 @@ eta= 0.    #normalized resistivity
 #to achieve an accuracy of <1e-12
 nb= 2000
 
-#initial guess for complex frequency
-start= [1.4 , -0.]
+#Long-wavelength Alfven root: omega/(kpar v_ti) ~ 1/sqrt(beta)
+start= [2.236, 0.]
 
-normalization=2          #1=d_i, Omega_ci;  2=rho_i||, k_||*rho_i||
+normalization=2          #1=d_i, Omega_ci;  2=rho_i||, k_||*v_ti||
 
 
 #====SCAN SETTINGS=====================================
@@ -41,7 +41,7 @@ scan_list1= []	  #instead of using the scan range, specify fixed values
 
 #====SETTINGS FOR SECOND SCAN DIMENSION================
 scanvar2= 'beta'      
-scan_range2= (-1,1.)  
+scan_range2= (0.2,1.)
 nval2= 20          #number of scanned values
 log2= 1
 scan_list2= []
@@ -50,7 +50,7 @@ scan_list2= []
 radius= 1.          #radius used for searching alternative roots
 dev_limit= 0.5         #limit on allowed deviations in amplitude and frequency, logarithmic distance
 cp_limit= 0.3         #limit on allowed deviations in cross phases, fraction of 2pi
-method= 'predict'   #prediction method for root position
+method= 'predict'   #append -bt to retry lost roots using intermediate points
 
 #====OUTPUT OPTIONS====================================
 resultfile= '1dscan.log'

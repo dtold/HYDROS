@@ -1,9 +1,9 @@
-#!/usr/bin/env python
+#!/usr/bin/env python3
 from __future__ import print_function, division
 import sys
 import os
 import numpy as np
-np.set_printoptions(threshold='nan')
+np.set_printoptions(threshold=np.inf)
 
 #add source code directory to path
 startdir=os.path.join(os.path.split(sys.argv[0])[0])
@@ -17,15 +17,13 @@ try:
 except:
     inputfile='parameters'
 
-par=open(inputfile,'r')
-p={}
-for line in par.readlines():
-    line=line.strip()
-    if len(line)>0:
-        if line[0]!='#':
-            if '#' in line: line=line[:line.index('#')]
-            var,val=line.split('=')
-            p[var]=val.strip()
+p = {}
+with open(inputfile) as par:
+    for line in par:
+        line = line.partition('#')[0].strip()
+        if line:
+            var, val = line.split('=', 1)
+            p[var.strip()] = val.strip()
 
 #from M. Oberparleitner's additions to ParIO.py in GENE:
 for var in p:
@@ -51,14 +49,18 @@ scan1=        [p['scanvar'],p['nval'],p['scan_range'],p['log'],p['scan_list1']]
 scan2=        [p['scanvar2'],p['nval2'],p['scan_range2'],p['log2'],p['scan_list2']]
 
 #generate output file paths
+os.makedirs('output', exist_ok=True)
 resultfilepath=os.path.join('output/',p['resultfile'])
 logfilepath=os.path.join('output/',p['logfile'])
 
 #run the code
-HYDROS(params,p['start'],scan1,scan2,p['log'],p['method'],scan_options,
-       scan_type=p['scan_type'],outfilename=logfilepath,scanfilename=resultfilepath,
-       normalization=p['normalization'])
+partial = HYDROS(params, p['start'], scan1, scan2, p['log'], p['method'], scan_options,
+                 scan_type=p['scan_type'], outfilename=logfilepath,
+                 scanfilename=resultfilepath, normalization=p['normalization'])
+if partial is not None:
+    sys.exit('Incomplete scan; see %s' % logfilepath)
 
-
+if p['scan_type'] == 'DR-map':
+    resultfilepath = 'DR2d.log'
 print('_'*80+'\n')
 print('Output files: %s, %s\n\n' %(resultfilepath,logfilepath))
