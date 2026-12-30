@@ -39,6 +39,28 @@ def test_resampling_preserves_physical_domain():
         assert np.all(np.diff(axis) > 0) and np.min(axis) > 0
 
 
+@pytest.mark.parametrize("variable, values", [
+    ("theta", [.2, 80., 90.]), ("k", [1.1, 1., 0.]),
+])
+def test_invalid_endpoint_cannot_round_into_domain(variable, values):
+    p = [2, 0., 0., 1., 1., 1., 1., 0., 64, 60., .1]
+    with pytest.raises(ValueError, match="Point 5"):
+        scans.prepare_scan(p, [variable, 5, None, 0, values],
+                           [None, 0, None, 0, []], '1d', 2)
+
+
+def test_resampling_keeps_zero_resistivity_and_paired_endpoints():
+    eta, _ = scans.setup_xarray([.15, .11, 0], [], None, None, 0, 0, 5, 0, '1d')
+    assert eta[-1] == 0
+    for order in (1, -1):
+        x, y = [.01, .1, 1.][::order], [.1, .05, 0.][::order]
+        for n in (1, 9):
+            k, eta = scans.setup_xarray(x, y, None, None, 0, 0, n, 0, '1d')
+            assert (k[0], eta[0]) == (x[0], y[0])
+            if n > 1:
+                assert (k[-1], eta[-1]) == (x[-1], y[-1])
+
+
 def test_map_inertial_and_thermal_axes_match(tmp_path):
     p = [2, 0., 0., .25, 1., 1., 1., 0., 64, 60., .1]
     factor = .1 * .5 * .5

@@ -1,12 +1,19 @@
 """Analytical HYDROS response and single-point solves. Internal units: rho_i||, k|| v_ti||."""
 # Jonathan Cookmeyer and Daniel Told, Summer 2015
 from contextvars import ContextVar
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
 
 import numpy as np
 from numpy.linalg import det
 from scipy.optimize import root
-from scipy.special import ive, wofz
+from scipy.special import cosdg, ive, sindg, wofz
+
+
+def _real_array(values):
+    a = np.asarray(values)
+    if a.dtype.kind not in 'iuf':
+        raise ValueError("Expected real numeric coordinates")
+    return a.astype(float, copy=False)
 
 
 @dataclass(frozen=True)
@@ -32,6 +39,18 @@ class Plasma:
         supplied = tuple(v is not None for v in (self.k, self.theta, self.kperp, self.kpar))
         if supplied not in ((True, True, False, False), (False, False, True, True)):
             raise ValueError("Supply either k and theta or kperp and kpar")
+        # Detach 0-D arrays and promote narrow NumPy types before doing any
+        # arithmetic. A frozen dataclass alone does not freeze array contents.
+        for field in fields(self):
+            value = getattr(self, field.name)
+            if value is None and field.name in ('k', 'theta', 'kperp', 'kpar'):
+                continue
+            a = np.asarray(value)
+            integer = field.name in ('normalization', 'nb')
+            if a.ndim or a.dtype.kind not in ('iu' if integer else 'iuf'):
+                expected = "an integer" if integer else "a real scalar"
+                raise ValueError(f"{field.name} must be {expected}")
+            object.__setattr__(self, field.name, int(a) if integer else float(a))
         self.internal()
 
     def internal(self):
@@ -83,8 +102,9 @@ def wavevector(params):
     if params[0] == 2:
         if not 0 < params[9] < 90:
             raise ValueError("HYDROS requires 0 < theta < 90 degrees")
-        angle = params[9] * np.pi / 180
-        return params[10] * np.sin(angle), params[10] * np.cos(angle)
+        # Degree-aware functions resolve the small complement near 90°.
+        angle = float(params[9])
+        return params[10] * sindg(angle), params[10] * cosdg(angle)
     if params[0] != 1:
         raise ValueError("wavevector_mode must be 1 or 2")
     return params[1], params[2]
@@ -101,7 +121,7 @@ def internal_parameters(params, normalization):
         return p, 1.
     # rho_parallel / d_i = sqrt(beta_parallel). eta always uses thermal units.
     for index in ((1, 2) if p[0] == 1 else (10,)):
-        p[index] *= np.sqrt(p[3])
+        p[index] = p[index] * np.sqrt(p[3])
     return p, wavevector(p)[1]
 
 
@@ -129,6 +149,7 @@ def _response(z):
 def _bessel_band(b, cap):
     # The band is fixed while searching in frequency. Never stop on a small
     # pair before a possible resonance. Drop only trailing exact zeros in ive.
+    cap = int(cap)
     gs = ive(np.arange(cap + 2), b)
     if not np.all(np.isfinite(gs)) or gs[0] <= 0:
         raise FloatingPointError("Invalid scaled Bessel coefficients")
@@ -361,7 +382,7 @@ def dispersion_map(plasma, real, imag, *, scaled=False):
     """Return a complex frequency grid and determinant magnitudes, shape (ny, nx)."""
     params, factor = plasma.internal()
     system = _System(params)
-    x, y = np.asarray(real, dtype=float), np.asarray(imag, dtype=float)
+    x, y = _real_array(real), _real_array(imag)
     if any(v.ndim != 1 or not v.size or not np.all(np.isfinite(v)) for v in (x, y)):
         raise ValueError("Map axes must be nonempty finite vectors")
     grid = x[None, :] + 1j*y[:, None]

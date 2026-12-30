@@ -15,6 +15,18 @@ PARAMETER = {'kperp': 1, 'kpar': 2, 'beta': 3, 'tau': 4, 'Tpar_Tperp': 5,
              'eta': 7, 'nb': 8, 'theta': 9, 'k': 10}
 
 
+def _resample(x, y, grid):
+    # PCHIP needs increasing knots; keep the requested direction in grid.
+    order = -1 if x[0] > x[-1] else 1
+    result = PchipInterpolator(x[::order], y[::order])(grid)
+    # The last cubic can miss a boundary (e.g. eta=0 or theta=90) by
+    # one ulp. Restore the supplied values, never clip to the valid domain.
+    result[0] = y[0]
+    if len(grid) > 1:
+        result[-1] = y[-1]
+    return result
+
+
 def _axis(values, bounds, logarithmic, count):
     if count < 1:
         raise ValueError("A scan needs at least one point")
@@ -24,12 +36,11 @@ def _axis(values, bounds, logarithmic, count):
         if len(values) == 1:
             return np.full(count, values[0], dtype=float)
         # Unconstrained cubic splines can introduce negative physical inputs.
-        spline = PchipInterpolator(range(len(values)), values)
-        return spline(np.linspace(0, len(values) - 1, count))
+        return _resample(range(len(values)), values, np.linspace(0, len(values) - 1, count))
     if logarithmic:
         if min(bounds) <= 0:
             raise ValueError("A logarithmic scan needs positive bounds")
-        return np.logspace(np.log10(bounds[0]), np.log10(bounds[1]), count)
+        return np.geomspace(*bounds, count)
     return np.linspace(*bounds, count)
 
 
@@ -48,10 +59,7 @@ def setup_xarray(scan_list, scan_list2, scan_range, scan_range2, log, log2,
     if len(scan_list) == precis or len(scan_list) == 1:
         return x, _axis(scan_list2, scan_range2, log2, precis)
     # A paired 1d scan follows y(x), not a Cartesian product.
-    if scan_list[0] > scan_list[-1]:
-        scan_list, scan_list2 = scan_list[::-1], scan_list2[::-1]
-    spline = PchipInterpolator(scan_list, scan_list2)
-    return x, spline(x)
+    return x, _resample(scan_list, scan_list2, x)
 
 
 @dataclass(frozen=True)
@@ -234,10 +242,10 @@ def _at(plasma, variables, point):
 
 def scan_grid(plasma, axis, values, second=None, paired=False):
     """Expand user-unit axes and validate all requested points before solving."""
-    x = np.asarray(values, dtype=float)
+    x = dr._real_array(values)
     axes = [(axis, x)]
     if second is not None:
-        axes.append((second[0], np.asarray(second[1], dtype=float)))
+        axes.append((second[0], dr._real_array(second[1])))
     names = tuple(name for name, _ in axes)
     if len(set(names)) != len(names):
         raise ValueError("The scan variables must be distinct")

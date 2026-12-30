@@ -123,6 +123,10 @@ This checks for a resolved simple zero, not the identity of the physical branch.
 
 From the checkout (or with its root on the Python path), imports and calls do not
 open files. Supply either `k` and `theta` in degrees or `kperp` and `kpar`.
+Use real scalars for physical inputs and integers for `nb` and `normalization`.
+`Plasma` copies scalar NumPy inputs, including zero-dimensional arrays. Near
+90° use double precision for the angle itself or specify the two components:
+an angle already rounded to 90° cannot be recovered.
 
 ```python
 import numpy as np

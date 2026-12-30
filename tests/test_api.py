@@ -9,6 +9,39 @@ import hydros
 from src import dispersion as dr
 
 
+def test_scalar_inputs_are_copied_before_conversion():
+    k = np.array(.1)
+    plasma = hydros.Plasma(k=k, theta=60., beta=.25, normalization=1, nb=np.int8(127))
+    assert k == .1
+    k[...] = .2
+    for _ in range(2):
+        root = hydros.solve(plasma, .05)
+        assert root.success
+        assert abs(root.frequency - (.04996093493-2.39503362e-6j)) < 1e-10
+    assert k == .2 and plasma.k == .1
+
+
+@pytest.mark.parametrize("theta", [np.float32(89.9999), np.nextafter(90., 0.)])
+def test_small_parallel_component_uses_represented_angle(theta):
+    t = float(theta)
+    x = .3 * np.sin(np.deg2rad(t))
+    p = .3 * np.sin(np.deg2rad(90. - t))
+    polar = hydros.Plasma(k=.3, theta=theta, normalization=1, nb=64)
+    cartesian = hydros.Plasma(kperp=x, kpar=p, normalization=1, nb=64)
+    reference = hydros.solve(cartesian, p)
+    point = hydros.solve(polar, p)
+    scan = hydros.scan(polar, p, "theta", [theta])
+    assert reference.success and point.success and scan.complete
+    np.testing.assert_allclose([point.frequency, scan.frequency[0]],
+                               reference.frequency, rtol=1e-10, atol=0)
+
+
+@pytest.mark.parametrize("beta", [np.complex128(1-.1j), np.array([1.]), True])
+def test_plasma_requires_real_scalars(beta):
+    with pytest.raises(ValueError):
+        hydros.Plasma(k=.1, theta=60, beta=beta)
+
+
 @pytest.mark.parametrize("normalization", [1, 2])
 @pytest.mark.parametrize("seed, omega_ci, by_over_bx", [
     (1.581252, .015812526055134142, -1j),
