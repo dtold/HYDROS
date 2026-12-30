@@ -16,13 +16,83 @@ useful to other members of the community, you are welcome to submit your changes
 https://github.com/dtold/HYDROS. Also, if you publish results based on this code, please cite the original paper
 by Told et al. (New J. Phys., 2016). 
 
-===== How to use the code =====
+## Run a scan
 
-Run `python3 hydros.py 1dscan` from the repository root, or replace `1dscan` with
-your own input file. Use trusted inputs only: the reader evaluates Python expressions.
-The driver writes to `output/` in the working directory and replaces existing files
-with the same names, including the example logs. Run `python3 -m pytest -q` with
-pytest installed to exercise the solver and scans in temporary directories.
+From the checkout, preview the example and then run it in a new directory:
+
+```sh
+python3 hydros.py 1dscan --check
+python3 hydros.py 1dscan --output-dir runs/alfven --plot scan.png
+```
+
+Omit `--plot` if Matplotlib is unavailable. Use `--help` for all options.
+`--check` validates the generated points and reports the active inputs, overrides,
+converted seed and filenames without running a solve or creating files. The driver
+refuses to overwrite existing files unless you specify `--overwrite`. The default
+directory is `output/`, which already contains historical logs for the example.
+Result, log, diagnostics and plot paths must be distinct and inside the output
+directory. To run the regression suite, use `python3 -m pytest -q` with pytest installed.
+
+The input format is one `key = value` per line with `#` comments. Use finite numbers,
+numeric pairs or lists, and quoted or bare names. The electron closure also accepts
+`gam = 5/3`. Input files are not Python programs: other expressions are rejected.
+Only the active wavevector and scan coordinates are required. For example, this
+is a complete input file for an Alfvén branch scan at fixed angle:
+
+```text
+beta = 0.25
+theta = 60
+normalization = 1
+scanvar = k
+scan_list1 = [.1, .11, .12]
+start = [.05, 0]
+method = predict-bt
+```
+
+The defaults are polar wavevectors, normalization 2, a 1D scan, linear spacing,
+`predict`, radius 1, amplitude limit 0.5 decades and cross-phase limit 0.3 turns.
+Plasma defaults are unit beta, equal temperatures, isotropic ions, isothermal
+electrons, zero resistivity and a harmonic cap of 2000.
+
+## Units
+
+Let vₜᵢ∥ = √(2 Tᵢ∥ / mᵢ), ρᵢ∥ = vₜᵢ∥ / Ωᵢ and β = βᵢ∥. The two input/output
+conventions below use the **parallel** temperature even for anisotropic ions.
+
+| `normalization` | All wavenumbers | Complex seed, frequency and map axes |
+|---|---|---|
+| 1 | k dᵢ | ω / Ωᵢ |
+| 2 (internal) | k ρᵢ∥ | ω / (k∥ vₜᵢ∥) |
+
+For a singly charged ion, ρᵢ∥ / dᵢ = √β. Multiply a mode-1 wavenumber by √β
+to get internal units. Divide the complex input seed by the **first** k∥ρᵢ∥.
+Multiply both output frequency components by the **local** k∥ρᵢ∥ to return to
+mode 1. This applies to every completed point, including partial scans and
+grids varying beta or angle. With the example above, k dᵢ = 0.1 means
+k ρᵢ∥ = 0.05, k∥ρᵢ∥ = 0.025 and the internal seed is 2. At fixed k dᵢ,
+a beta scan changes k ρᵢ∥. Holding the same numeric k in mode 2 is a
+different physical scan.
+
+Neither setting means ω / (k∥ v_A) in general. To obtain that frequency,
+multiply the internal value by √β. Field ratios are dimensionless.
+`eta` always uses magnetic diffusivity divided by ρᵢ∥² Ωᵢ, even in mode 1;
+divide a diffusivity in dᵢ² Ωᵢ units by β before supplying it.
+
+## Interpret the results
+
+The scan file retains eight numeric columns: the two scan variables (zero in the
+unused second column), Re ω, Im ω, and the real and imaginary parts of dBy/dBz and
+dn/dBz. The fourth column is **signed growth**, negative for damping. Older files
+labelled this column `-gamma` even though their values had the same sign convention.
+The verbose log labels internal solver candidates separately from output frequencies.
+
+The companion `<resultfile>.json` records the inputs, units, first state, Git HEAD
+when available, library versions, full-precision values and per-point checks.
+Complex quantities are [real, imaginary] pairs. Undefined ratios are null there and
+NaN in the text file. Inspect `complete`, `failure` and `failed_point` before using a
+partial scan. Exit statuses are 0 for completion, 1 for an unresolved point or masked
+map sample, and 2 for input or I/O errors. Scan plots mark recoveries and show signed
+growth, polarization overlap and the scaled residual alongside the real frequency.
 
 HYDROS follows one root, so the initial guess matters. The example starts near the
 long-wavelength Alfvén frequency, `1/sqrt(beta)` in normalization 2. An older example
@@ -38,7 +108,7 @@ at most 1e-10. It obtains the polarization from the corresponding right singular
 For density-dominated modes it also solves the transverse equations at unit density and
 checks the result against all rows. A vanishing magnetic denominator gives undefined
 ratios (NaN), not a failed frequency. The sixth return value is the complex
-**row-normalized determinant**. Direct `DR` calls and dispersion maps still use the
+**row-normalized determinant**. Direct `DR` calls and default maps use the
 raw determinant. A local check probes the determinant in four directions with fixed row scales.
 It rejects unresolved slopes or a large estimated frequency correction, including flat, nearly
 singular regions. This checks for a resolved simple zero, not the identity of the physical branch.
@@ -76,112 +146,71 @@ for the completed prefix. On failure check `failed_point` and `failure`. Only th
 low-level `DR` and `DR_Solve` interfaces export a last matrix for existing clients.
 Use `matrix` for independent evaluations.
 
-===== Input parameters =====
+## Input reference
 
--- wavevector_mode: Determines whether kperp and kpar are used to define the wave vector (set the parameter to 1),
-   or whether k (the magnitude of the wavenumber) and theta are used (set the parameter to 2).
+- `wavevector_mode=1`: supply `kperp` and `kpar`. Mode 2 uses magnitude `k` and
+  `theta` in degrees. Both components must be positive. The causal prescription
+  assumes kpar > 0, and the exact parallel and perpendicular limits are singular.
+- `beta` is parallel ion beta, `tau` is Tᵢ∥/Tₑ, and `Tpar_Tperp` is Tᵢ∥/Tᵢ⊥.
+  All must be positive, as must the electron polytropic coefficient `gam` (1 for
+  isothermal, 5/3 for adiabatic). Resistivity `eta` must be nonnegative.
+- `nb` caps positive and negative harmonics. The solver sums a fixed band through
+  the cap except for trailing Bessel weights that underflow to zero. Missing Bessel
+  mass, second moment and edge weights, including possible resonance enhancement,
+  enter the 1e-12 tail check. This is an indicator, not a frequency error bound.
+  Increase `nb` to check resolution. `start` is [real frequency, signed growth].
+- `scan_type` is `1d`, `2d` or `DR-map`. The first variable varies fastest in
+  a 2D grid. Each row starts from the first root of the preceding row.
+- `scanvar` may be an active wavevector coordinate, `beta`, `tau`, `Tpar_Tperp`,
+  `eta` or integer `nb`. The scan overrides the nominal value. Use `scan_range`
+  = (first, last), `nval` and `log` = 0 (linear) or 1 (positive logarithmic).
+- `scan_list1` overrides the range and spacing. Omit `nval` or set it to the
+  list length for the exact points. A different count requests shape-preserving
+  interpolation. All generated states are validated before the scan.
+- The second axis uses `scanvar2`, `scan_range2`, `nval2`, `log2` and
+  `scan_list2`. Two lists on a 1D path specify pairs, not a Cartesian product.
+  Resampling a paired path requires strictly monotone first coordinates; the
+  second variable is interpolated as a function of the first.
+- `method='default'` starts from the previous frequency. `predict` extrapolates
+  from up to three prior points on the same row. The `-ldr` suffix reduces only
+  a damped prediction's magnitude by 25%. A local polish can retry near misses.
+- Append `-bt` last, for example `predict-ldr-bt`, to try intermediate points
+  before wider searches. This bisects failed steps and also refines jumps above
+  10% of the previous complex frequency magnitude (floor 1e-3 in internal units).
+  Maximum depth is three. Intermediate points never enter the requested grid.
+  `radius` sets the largest ring search radius relative to the predicted frequency;
+  zero disables rings. JSON `tracking` distinguishes primary, previous-seed,
+  ring, backtracked and refined points. Inspect recoveries: no predictor can
+  guarantee a unique branch. Refine and reverse sensitive sections of a scan.
+- `dev_limit` limits changes in complex-frequency and field-ratio magnitudes in
+  decades. `cp_limit` limits phase changes in turns. The tracker also compares
+  complex-frequency jumps and phase-independent overlap of unit polarizations.
+  It requires overlap ≥ 0.5 and rejects jumps exceeding the larger of 1e-3
+  and 75% of the larger frequency magnitude. When both real frequencies are
+  below 1e-3 in magnitude or field ratios are unreliable, it requires overlap
+  ≥ 0.99 in place of ratio tests. A branch split can require separate seeds
+  for the two propagation directions.
+- `resultfile` and `logfile` select scan and log filenames; the defaults are
+  `scan.log` and `output.log`. The supplied example sets `resultfile='1dscan.log'`.
 
--- kperp: The component of the wavenumber perpendicular to the background magnetic field.
+## Dispersion maps
 
--- kpar: The component of the wavenumber parallel to the background magnetic field.
+Set `scan_type = DR-map` in a file named `map.in` and specify the desired
+plasma and wavevector. No seed or scan axes are needed. For example:
 
--- k: The absolute value of the wavenumber.
+```sh
+python3 hydros.py map.in --output-dir maps --real 0 2 --imag -1 0 --shape 121 81 --scaled --plot map.png
+python3 tools/PlotDR2d.py maps/DR2d.log --save redisplayed.png
+```
 
--- theta: The wave propagation angle (relative to the background magnetic field) in degrees.
-
--- beta: The ratio of the parallel ion thermal pressure to the magnetic pressure. (i.e. beta = 8 * pi *n * T_i|| / B^2)
-
--- tau: The ratio of the parallel ion temperature to the electron temperature (assumed isotropic).
-
--- Tpar_Tperp: The ratio of parallel to perpendicular ion temperature.
-
--- gam: The polytropic coefficient used for the electron equation of state. gam=1 corresponds to isothermal electrons,
-   and gam=5/3 corresponds to adiabatic electrons.
-
--- eta: A normalized resistivity that can be added to the Ohm's law determining the electric field, which is often
-   used in hybrid-kinetic turbulence codes. In both modes eta is magnetic diffusivity divided by
-   rho_i||^2 Omega_ci. Divide a value in d_i^2 Omega_ci units by parallel beta before supplying it.
-
--- nb: Positive cyclotron harmonic cap. The solver sums both signs and the zero harmonic,
-   retaining a fixed band through the cap except for trailing Bessel weights that underflow to zero.
-   It checks the missing Bessel mass, second moment and edge weights, allowing for damped resonances
-   outside the band. Increase nb if a solve reports insufficient resolution. The 1e-12 tail test
-   is an indicator, not a bound on frequency error; check sensitive results by increasing nb.
-
--- start: Initial guess for complex frequency. Should be set close to a known value of the mode that is to be
-   tracked. 
-
--- normalization: The normalization to be used for in/output of wave numbers and frequencies. A setting of 1
-   corresponds to wavenumbers normalized in d_i units and frequencies normalized to the ion cyclotron frequency.
-   A setting of 2 corresponds to wavenumbers normalized in rho_i|| units (i.e. thermal gyroradius computed with
-   the parallel ion temperature) and frequencies normalized to k_|| * v_ti||. This is the setting the code uses
-   internally. With normalization 1, the starting frequency uses the parallel wavenumber at the first scan
-   point. Each output frequency, including its imaginary part, uses the local parallel wavenumber.
-   Conversion is pointwise even in beta scans: k rho_i|| = (k d_i) sqrt(beta), and
-   omega/Omega_ci = (kpar rho_i||) omega/(kpar v_ti||). Partial scans return the requested units too.
-   Both components must be positive: the current Landau prescription requires positive kpar, and
-   exact parallel and perpendicular propagation are singular. Use 0 < theta < 90 degrees.
-
--- scan_type: '1d' follows a single path. '2d' uses a rectangular grid with the first variable varying
-   fastest. Each row starts from the first root of the preceding row. 'DR-map' instead writes a raw
-   determinant map in the selected axis units to DR2d.log for a single set of parameters. The map window and
-   resolution are set in src/scan_tools.py.
-
--- scanvar: Use kperp or kpar in wavevector mode 1, k or theta in mode 2, or beta, tau, Tpar_Tperp,
-   eta or the integer harmonic cap nb in either mode.
-   
--- scan_range: Defines the range of the scan in the format (start, end). The scan range variable will supercede
-   the value defined for this variable in the top part of the file.
-   
--- nval: The number of scanned values within the scan range. Using a higher number can be helpful if the solver
-   loses track of the mode.
-   
--- log: Set to 1 to use logarithmic spacing, or 0 to use linear spacing of the scan nodes.
-
--- scan_list1: Overrides scan_range and log. Set nval to the list length to use the exact values;
-   otherwise the code uses shape-preserving interpolation to nval points.
-
-The second dimension uses scanvar2, scan_range2, nval2, log2 and scan_list2. In a 2d scan the axes are
-independent. In a 1d scan, two lists of equal length specify paired coordinates. If resampling a paired
-path, supply strictly monotone first coordinates; the second variable is interpolated as a function
-of the first.
-
--- radius: After the first root, if a solve or continuity check fails, probe around the predicted
-   complex frequency and retry from the lowest-residual direction on each ring. The largest radius
-   is this fraction of the predicted frequency magnitude. Set it to zero to disable the ring search.
-
--- dev_limit: Maximum change in the magnitudes of the complex frequency and the two field ratios
-   between successive roots, in decades. The frequency magnitude has a floor of 1e-3 in internal units.
-
--- cp_limit: Maximum phase change of dBy/dBz and dn/dBz, as a fraction of a full turn.
-
-The tracker checks changes in complex frequency and phase-independent overlap of unit polarization
-vectors even through marginality. If both real frequencies have magnitude below 1e-3 in internal
-units, ratios can diverge at a zero of dBz. In that case the tracker requires overlap of at least
-0.99 instead of checking individual ratios. A failure at a branch split may require a new starting
-guess for each propagation direction.
-
--- method: Which method to use for predicting the position of the new root. Possible choices are
-   -- "default": use old solution as starting point
-   -- "predict": use parabolic extrapolation to predict new root position
-   -- if "-ldr" is appended to the method name, only damped predictions are biased toward zero, in
-      order to prefer less damped solutions
-   -- append "-bt" last (e.g. "predict-bt" or "default-ldr-bt") to enable backtracking.
-      If local continuation fails after a successful point, HYDROS bisects the step and retries
-      via the midpoint before trying ring searches, to a maximum depth of three. It checks continuity at every substep. The log
-      records the retries; the result file contains only requested points, even at row boundaries.
-
-If the initial solve or any later step fails after the available retries, the driver exits with a nonzero
-status and leaves the completed part of the scan in the result file. Check the starting guess and the
-log before interpreting a partial scan.
-
--- resultfile: Set the filename into which the results will be written. The output format is:
-   var1 & var2 & frequency & damping rate & Re(dBy/dBz) & Im(dBy/dBz) & Re(dn/dBz) & Im(dn/dBz)
-   The fourth column is the signed imaginary part of the frequency (negative for damping), despite
-   the historical "-gamma" header.
-
--- logfile: Set the filename of the log file, into which the more verbose output of the root finding and scanning
-   procedures are saved. It is recommended that this file be inspected in case of any unexpected problems. 
+The map contains Re ω, Im ω and determinant magnitude for a rectangular grid.
+The default is the raw determinant; `--scaled` uses row normalization.
+The default 101 × 101 window spans [0, 3] and [−3, 0] in internal units,
+converted to the selected units. Explicit bounds always use the selected units.
+An unresolved harmonic band, an internal growth rate below −20 or a nonfinite
+evaluation gives a masked sample. A minimum on the map is **not** a confirmed root.
+The standalone viewer also accepts legacy three-column maps without metadata,
+assuming normalization 2 and a raw determinant.
 
 Finally, if there are any further questions about aspects not covered in this brief manual, do not hesitate to send
 an e-mail to dtold &AT& ipp.mpg.de.

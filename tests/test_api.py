@@ -55,3 +55,10 @@ def test_named_scan_and_point_frequency_units():
     assert mode.frequency == pytest.approx(track.frequency[0])
     assert mode.normalization == track.normalization == track.roots[0].normalization == 1
     assert np.all(np.isfinite(track.table()))
+
+
+def test_unresolved_map_cells_are_masked_without_losing_valid_samples():
+    p = hydros.Plasma(k=.1, theta=60., beta=.2, nb=64)
+    _, magnitude = hydros.dispersion_map(p, [0., 1.], [-19., 0.])
+    assert np.isnan(magnitude[0]).all()
+    assert np.isfinite(magnitude[1]).all()

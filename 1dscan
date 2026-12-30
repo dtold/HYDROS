@@ -12,10 +12,9 @@ beta= 0.2    # beta_i||
 tau= 1.    # T_i|| / T_e
 Tpar_Tperp= 1.    # T_i|| / T_i_perp
 gam= 1.    #1=isothermal electrons; 5/3=adiabatic electrons
-eta= 0.    #normalized resistivity
+eta= 0.    #diffusivity in rho_i_parallel**2 Omega_ci units in both modes
 
-#Maximum number of terms in Bessel sums, will automatically truncate
-#to achieve an accuracy of <1e-12
+#Harmonic cap on either side of zero. Increase if the tail check fails.
 nb= 2000
 
 #Long-wavelength Alfven root: omega/(kpar v_ti) ~ 1/sqrt(beta)

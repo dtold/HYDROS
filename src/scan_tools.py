@@ -144,7 +144,7 @@ def _solve_step(system, guess, history, options, log, allow_rings):
 
     def attempt(seed):
         if log is not None:
-            print("start =", seed, file=log)
+            print("start (internal) =", seed, file=log)
         result = dr._solve(system, seed, log)
         if result.success and previous and not _continuous(result, previous, dev_limit, cp_limit):
             if log is not None:
@@ -220,25 +220,33 @@ def scan(plasma, start, axis, values, *, second=None, paired=False,
          method='predict', radius=1., dev_limit=.5, cp_limit=.3, log=None):
     """Continue a mode on an explicit path or rectangular grid. No file I/O."""
     grid = scan_grid(plasma, axis, values, second, paired)
-    return _track(plasma, complex(start), grid, method, (radius, dev_limit, cp_limit), log)
+    return track(plasma, complex(start), grid, method, (radius, dev_limit, cp_limit), log)
 
 
-def _track(plasma, start, grid, method, options, log):
-    names, points, width = grid
-    depth = 3 if method.endswith('-bt') else 0
-    if depth:
-        method = method[:-3]
-    if method not in ('default', 'predict', 'ldr', 'default-ldr', 'predict-ldr'):
+def validate_tracking(start, method, options):
+    base = method[:-3] if method.endswith('-bt') else method
+    if base not in ('default', 'predict', 'ldr', 'default-ldr', 'predict-ldr'):
         raise ValueError("Unknown tracking method: " + method)
     if not np.isfinite(start) or not all(np.isfinite(v) and v >= 0 for v in options):
         raise ValueError("Need a finite seed and finite nonnegative tracking options")
+
+
+def track(plasma, start, grid, method, options, log):
+    validate_tracking(start, method, options)
+    names, points, width = grid
+    depth = 3 if method.endswith('-bt') else 0
 
     def advance(point, history, remaining):
         params, factor = _at(plasma, names, point).internal()
         guess = _predict(history, point, method) if history else start/factor
         result, kind = _solve_step(dr._System(params), guess, history, options,
                                    log, allow_rings=not remaining)
-        if result.success or not history or not remaining:
+        if not history or not remaining:
+            return result, kind, factor
+        # A large jump can pass all local tests on a different branch,
+        # even with excellent polarization overlap. Prefer shorter steps.
+        old = history[-1][1].frequency
+        if result.success and abs(result.frequency - old) <= .1 * max(1e-3, abs(old)):
             return result, kind, factor
 
         previous = history[-1][0]
@@ -252,15 +260,21 @@ def _track(plasma, start, grid, method, options, log):
             print("Backtracking via", middle, "to", point, file=log)
         intermediate, _, _ = advance(middle, history, remaining - 1)
         if not intermediate.success:
-            return result, kind, factor
+            if result.success:
+                result = replace(result, status="ambiguous branch")
+            return result, 'failed', factor
         retry, _, _ = advance(point, history[-2:] + [(middle, intermediate)], remaining - 1)
+        if result.success and retry.success:
+            if log is not None:
+                print("Coarse and refined candidates:", result.frequency, retry.frequency, file=log)
+            return retry, 'refined', factor
         return retry, 'backtrack', factor
 
     roots, tracking, overlaps, history = [], [], [], []
     failure, failed_point = "", ()
     for i, point in enumerate(points):
         if log is not None:
-            print("\nComputing index no.", i + 1, dict(zip(names, point)), file=log)
+            print("\nComputing index no.", i + 1, dict(zip(names, point.tolist())), file=log)
         if i and i % width == 0:
             # Seed vertically from the previous row's first point.
             history = [previous_row_start]
@@ -279,21 +293,15 @@ def _track(plasma, start, grid, method, options, log):
         roots.append(replace(result, frequency=result.frequency*factor,
                              normalization=plasma.normalization))
         tracking.append(kind)
+        if log is not None:
+            print("Accepted:", roots[-1].frequency, "in output units,", kind,
+                  "overlap:", overlaps[-1], "ratios valid:", result.ratios_valid, file=log)
     return ScanResult(names, points[:len(roots)], tuple(roots), tuple(tracking),
                       np.asarray(overlaps), plasma.normalization, len(points),
                       failure, failed_point)
 
 
-def HYDROS(params, start, scan1, scan2, log=1, method='default',
-           scan_options=(1., 1000., 1.), outfilename='output.log',
-           scanfilename='scan.log', scan_type='1d', normalization=1):
-    """Legacy file interface. Return the completed prefix only on failure."""
-    if scan_type == 'DR-map':
-        w, values = dr.PlotDR2d(params, np=(800, 800), cntr=[1.5, -1.5],
-                                raxis=3., iaxis=3., outfilename=outfilename,
-                                normalization=normalization)
-        write_2d_scan('DR2d.log', w.real, w.imag, values)
-        return
+def prepare_scan(params, scan1, scan2, scan_type, normalization):
     var, nx, bounds, log, values = scan1
     var2, ny, bounds2, log2, values2 = scan2
     x, y = setup_xarray(values, values2, bounds, bounds2, log, log2, nx, ny, scan_type)
@@ -307,13 +315,28 @@ def HYDROS(params, start, scan1, scan2, log=1, method='default',
         p[PARAMETER[name]] = round(axis[0]) if name == 'nb' else axis[0]
     plasma = dr.from_parameters(p, normalization)
     names, points, _ = scan_grid(plasma, var, x, None if y is None else (var2, y), y is not None)
+    return plasma, (names, points, nx)
+
+
+def HYDROS(params, start, scan1, scan2, log=1, method='default',
+           scan_options=(1., 1000., 1.), outfilename='output.log',
+           scanfilename='scan.log', scan_type='1d', normalization=1):
+    """Legacy file interface. Return the completed prefix only on failure."""
+    if scan_type == 'DR-map':
+        _, factor = dr.internal_parameters(params, normalization)
+        w, values = dr.PlotDR2d(params, np=(800, 800), cntr=[1.5*factor, -1.5*factor],
+                                raxis=3.*factor, iaxis=3.*factor, outfilename=outfilename,
+                                normalization=normalization)
+        write_2d_scan('DR2d.log', w.real, w.imag, values, normalization)
+        return
+    plasma, grid = prepare_scan(params, scan1, scan2, scan_type, normalization)
     with open(outfilename, 'w') as logfile:
-        result = _track(plasma, complex(*start), (names, points, nx), method, scan_options, logfile)
+        result = track(plasma, complex(*start), grid, method, scan_options, logfile)
     write_scan(scanfilename, result)
     if not result.complete:
-        return (x[:len(result.roots)], result.frequency.real, result.frequency.imag,
+        return (result.points[:, 0], result.frequency.real, result.frequency.imag,
                 result.by_over_bz, result.density_over_bz,
-                None if y is None else y[:len(result.roots)])
+                None if len(result.variables) == 1 else result.points[:, 1])
 
 
 def write_scan(path, result):
@@ -322,8 +345,8 @@ def write_scan(path, result):
     np.savetxt(path, result.table(), fmt='%16.8e', header=' '.join(header))
 
 
-def write_2d_scan(file, w, g, DR):
-    with open(file, 'w') as output:
-        output.write('#%15s %16s %16s\n' % ('omega', 'gamma', 'DR'))
-        for values in zip(w.flat, g.flat, DR.flat):
-            output.write('%16.8e %16.8e %16.8e\n' % values)
+def write_2d_scan(file, w, g, DR, normalization=2, scaled=False):
+    ny, nx = DR.shape
+    header = f"omega gamma abs_det normalization={normalization} scaled={int(scaled)} nx={nx} ny={ny}"
+    np.savetxt(file, np.column_stack((w.ravel(), g.ravel(), DR.ravel())),
+               header=header, fmt='%.16e')

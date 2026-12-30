@@ -360,12 +360,16 @@ def dispersion_map(plasma, real, imag, *, scaled=False):
         raise ValueError("Map axes must be nonempty finite vectors")
     grid = x[None, :] + 1j*y[:, None]
     values = np.empty(grid.shape)
-    for index, frequency in np.ndenumerate(grid):
-        w = frequency/factor
-        if w.imag < -20 or _harmonic_error(system.gs, system.b, w, system.p) > 1e-12:
-            values[index] = np.nan
-        else:
-            values[index] = abs(system.scaled(w)[0] if scaled else det(system.matrix(w)))
+    # A raw determinant can overflow even with finite scaled rows.
+    # Mask individual unresolvable samples instead of losing the entire map.
+    with np.errstate(all='ignore'):
+        for index, frequency in np.ndenumerate(grid):
+            w = frequency/factor
+            if w.imag < -20 or _harmonic_error(system.gs, system.b, w, system.p) > 1e-12:
+                values[index] = np.nan
+            else:
+                value = system.scaled(w)[0] if scaled else det(system.matrix(w))
+                values[index] = abs(value) if np.isfinite(value) else np.nan
     return grid, values
 
 

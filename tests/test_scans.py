@@ -23,7 +23,7 @@ def scan(tmp_path, *, expect_success=True, **settings):
 
 
 def run_driver(tmp_path, input_file, expect_success=True):
-    run = subprocess.run([sys.executable, '-B', ROOT / 'hydros.py', input_file],
+    run = subprocess.run([sys.executable, '-B', ROOT / 'hydros.py', input_file, '--overwrite'],
                          cwd=tmp_path, capture_output=True, text=True, timeout=30)
     log = tmp_path / 'output/output.log'
     assert (run.returncode == 0) == expect_success, run.stderr or run.stdout
@@ -113,13 +113,18 @@ def test_lower_damping_bias_preserves_growth_at_a_repeated_point(tmp_path):
     np.testing.assert_allclose(data[:, 3], .354597895, rtol=2e-7)
 
 
-def test_midpoint_precedes_distant_ring_root(tmp_path):
+@pytest.mark.parametrize("method, end, endpoint", [
+    ("predict-bt", 3.6, [4.12139748, -.89190306]),
+    ("predict-ldr-bt", 3.6, [4.12139748, -.89190306]),
+    ("predict-bt", 3.8, [3.94067382, -.89840016]),
+])
+def test_midpoint_precedes_distant_root(tmp_path, method, end, endpoint):
     settings = dict(beta=.2, theta=85., start=[4.68269, -1.02278],
-                    scan_range=(3., 3.6), method='predict-bt')
+                    scan_range=(3., end), method=method)
     coarse = scan(tmp_path, nval=2, **settings)
     fine = scan(tmp_path, nval=9, **settings)
     np.testing.assert_allclose(coarse[-1], fine[-1], rtol=2e-7, atol=1e-10)
-    np.testing.assert_allclose(coarse[-1, 2:4], [4.12139748, -.89190306], atol=2e-7)
+    np.testing.assert_allclose(coarse[-1, 2:4], endpoint, atol=2e-7)
 
 
 def test_split_does_not_silently_change_to_a_different_damped_mode(tmp_path):
