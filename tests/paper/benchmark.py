@@ -96,7 +96,7 @@ def test_bernstein_curve(harmonic):
         curve = []
         for k in kdi:
             # beta_i_parallel = 1, so k rho_i_parallel = k d_i.
-            factor = 1. if norm == 1 else k * np.cos(np.deg2rad(theta))
+            factor = 1. if norm == 1 else k * np.sin(np.deg2rad(90. - theta))
             plasma = hydros.Plasma(k=k, theta=theta, nb=64, normalization=norm)
             root = hydros.solve(plasma, w / factor)
             assert root.success, (norm, k, root.status)

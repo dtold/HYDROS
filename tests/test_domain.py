@@ -61,6 +61,11 @@ def test_resampling_keeps_zero_resistivity_and_paired_endpoints():
                 assert (k[-1], eta[-1]) == (x[-1], y[-1])
 
 
+def test_legacy_grid_does_not_discard_imaginary_coordinates():
+    with pytest.raises(ValueError, match="real"):
+        scans.setup_xarray(np.array([.1+.2j, 1+.3j]), [], None, None, 0, 0, 2, 0, '1d')
+
+
 def test_map_inertial_and_thermal_axes_match(tmp_path):
     p = [2, 0., 0., .25, 1., 1., 1., 0., 64, 60., .1]
     factor = .1 * .5 * .5

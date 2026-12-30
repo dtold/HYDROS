@@ -11,8 +11,7 @@ else:
     import dispersion as dr
 
 
-PARAMETER = {'kperp': 1, 'kpar': 2, 'beta': 3, 'tau': 4, 'Tpar_Tperp': 5,
-             'eta': 7, 'nb': 8, 'theta': 9, 'k': 10}
+SCAN_VARIABLES = {'kperp', 'kpar', 'k', 'theta', 'beta', 'tau', 'Tpar_Tperp', 'eta', 'nb'}
 
 
 def _resample(x, y, grid):
@@ -31,12 +30,14 @@ def _axis(values, bounds, logarithmic, count):
     if count < 1:
         raise ValueError("A scan needs at least one point")
     if len(values):
+        values = dr._real_array(values)
         if len(values) == count:
-            return np.asarray(values, dtype=float)
+            return values
         if len(values) == 1:
             return np.full(count, values[0], dtype=float)
         # Unconstrained cubic splines can introduce negative physical inputs.
         return _resample(range(len(values)), values, np.linspace(0, len(values) - 1, count))
+    bounds = dr._real_array(bounds)
     if logarithmic:
         if min(bounds) <= 0:
             raise ValueError("A logarithmic scan needs positive bounds")
@@ -44,12 +45,12 @@ def _axis(values, bounds, logarithmic, count):
     return np.linspace(*bounds, count)
 
 
-def setup_xarray(scan_list, scan_list2, scan_range, scan_range2, log, log2,
-                 precis, precis2, scan_type):
+def _scan_axes(scan_list, scan_list2, scan_range, scan_range2, log, log2,
+               precis, precis2, scan_type):
     x = _axis(scan_list, scan_range, log, precis)
     if scan_type == '2d':
         y = _axis(scan_list2, scan_range2, log2, precis2)
-        return np.tile(x, len(y)), np.repeat(y, len(x))
+        return x, y
     if scan_type != '1d':
         raise ValueError("Unknown scan type: %s" % scan_type)
     if not len(scan_list2):
@@ -59,7 +60,19 @@ def setup_xarray(scan_list, scan_list2, scan_range, scan_range2, log, log2,
     if len(scan_list) == precis or len(scan_list) == 1:
         return x, _axis(scan_list2, scan_range2, log2, precis)
     # A paired 1d scan follows y(x), not a Cartesian product.
-    return x, _resample(scan_list, scan_list2, x)
+    return x, _resample(dr._real_array(scan_list), dr._real_array(scan_list2), x)
+
+
+def _cartesian(x, y):
+    return np.tile(x, len(y)), np.repeat(y, len(x))
+
+
+def setup_xarray(scan_list, scan_list2, scan_range, scan_range2, log, log2,
+                 precis, precis2, scan_type):
+    """Legacy helper returning flattened coordinates, not separate axes."""
+    x, y = _scan_axes(scan_list, scan_list2, scan_range, scan_range2, log, log2,
+                      precis, precis2, scan_type)
+    return _cartesian(x, y) if scan_type == '2d' else (x, y)
 
 
 @dataclass(frozen=True)
@@ -131,13 +144,23 @@ class _Step:
 
 
 def _predict(history, target, method):
-    guess = history[-1].root.frequency
-    if method.startswith('predict') and len(history) > 1:
-        x = [step.point[0] for step in history]
-        if len(set(x)) == len(x):
-            values = [step.root.frequency for step in history]
-            guess = polyval(target[0], polyfit(x, values, len(x) - 1))
-    return guess
+    previous = history[-1].root.frequency
+    if not method.startswith('predict') or len(history) == 1:
+        return previous
+    x = [step.point[0] for step in history]
+    if len(set(x)) != len(x):
+        return previous
+    # Fit around the latest point in units of the local span. Unshifted
+    # powers are nearly dependent for narrow angle scans.
+    dx = np.asarray(x) - x[-1]
+    span = max(abs(dx))
+    values = [step.root.frequency for step in history]
+    coefficients, (_, rank, _, _) = polyfit(dx/span, values, len(x)-1, full=True)
+    if rank != len(x):
+        return previous
+    with np.errstate(over='ignore', invalid='ignore'):
+        guess = polyval((target[0] - x[-1])/span, coefficients)
+    return guess if np.isfinite(guess) else previous
 
 
 def _log_change(a, b):
@@ -250,7 +273,7 @@ def scan_grid(plasma, axis, values, second=None, paired=False):
     if len(set(names)) != len(names):
         raise ValueError("The scan variables must be distinct")
     for name, v in axes:
-        if name not in PARAMETER or getattr(plasma, name) is None:
+        if name not in SCAN_VARIABLES or getattr(plasma, name) is None:
             raise ValueError("Invalid scan variable for this wavevector mode: " + name)
         if v.ndim != 1 or not v.size:
             raise ValueError("Scan axes must be nonempty vectors")
@@ -258,7 +281,7 @@ def scan_grid(plasma, axis, values, second=None, paired=False):
         raise ValueError("A paired path needs two equally long axes")
     if second is not None and not paired:
         y = axes[1][1]
-        points = np.column_stack((np.tile(x, len(y)), np.repeat(y, len(x))))
+        points = np.column_stack(_cartesian(x, y))
     else:
         points = np.column_stack([v for _, v in axes])
     for i, point in enumerate(points):
@@ -290,11 +313,12 @@ def track(plasma, start, grid, method, options, log):
     depth = 5 if method.endswith('-bt') else 0
 
     def advance(point, history, remaining):
-        params, factor = _at(plasma, names, point).internal()
+        state = _at(plasma, names, point)
+        factor = state.frequency_scale
         prior = history[-1] if history else None
         if prior and np.array_equal(prior.point, point):
             return prior, 'primary', factor
-        system = dr._System(params)
+        system = dr._System(state)
         guess = _predict(history, point, method) if history else start/factor
         result, kind = _solve_step(system, point, guess, prior, options, log,
                                    method, remaining)
@@ -362,21 +386,24 @@ def track(plasma, start, grid, method, options, log):
                       failure, failed_point)
 
 
-def prepare_scan(params, scan1, scan2, scan_type, normalization):
+def prepare_grid(settings, scan1, scan2, scan_type):
+    """Resolve the first point before validating nominal placeholders."""
     var, nx, bounds, log, values = scan1
     var2, ny, bounds2, log2, values2 = scan2
-    x, y = setup_xarray(values, values2, bounds, bounds2, log, log2, nx, ny, scan_type)
-    # Legacy input files may contain placeholders for the scanned variables.
-    p = list(params)
-    for name, axis in zip((var, var2), (x, y)):
-        if axis is None:
-            continue
-        if name not in PARAMETER:
-            raise ValueError("Unknown scan variable: " + name)
-        p[PARAMETER[name]] = round(axis[0]) if name == 'nb' else axis[0]
-    plasma = dr.from_parameters(p, normalization)
-    names, points, _ = scan_grid(plasma, var, x, None if y is None else (var2, y), y is not None)
-    return plasma, (names, points, nx)
+    x, y = _scan_axes(values, values2, bounds, bounds2, log, log2, nx, ny, scan_type)
+    first = dict(settings)
+    for name, axis in ((var, x), (var2, y)):
+        if axis is not None:
+            if name not in SCAN_VARIABLES:
+                raise ValueError("Unknown scan variable: " + name)
+            first[name] = round(axis[0]) if name == 'nb' else axis[0]
+    plasma = dr.from_settings(first)
+    second = None if y is None else (var2, y)
+    return plasma, scan_grid(plasma, var, x, second, paired=scan_type == '1d' and y is not None)
+
+
+def prepare_scan(params, scan1, scan2, scan_type, normalization):
+    return prepare_grid(dr.legacy_settings(params, normalization), scan1, scan2, scan_type)
 
 
 def HYDROS(params, start, scan1, scan2, log=1, method='default',
@@ -384,7 +411,7 @@ def HYDROS(params, start, scan1, scan2, log=1, method='default',
            scanfilename='scan.log', scan_type='1d', normalization=1):
     """Legacy file interface. Return the completed prefix only on failure."""
     if scan_type == 'DR-map':
-        _, factor = dr.internal_parameters(params, normalization)
+        factor = dr.from_parameters(params, normalization).frequency_scale
         w, values = dr.PlotDR2d(params, np=(800, 800), cntr=[1.5*factor, -1.5*factor],
                                 raxis=3.*factor, iaxis=3.*factor, outfilename=outfilename,
                                 normalization=normalization)

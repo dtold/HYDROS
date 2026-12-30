@@ -51,13 +51,46 @@ class Plasma:
                 expected = "an integer" if integer else "a real scalar"
                 raise ValueError(f"{field.name} must be {expected}")
             object.__setattr__(self, field.name, int(a) if integer else float(a))
-        self.internal()
+        if self.normalization not in (1, 2):
+            raise ValueError("normalization must be 1 or 2")
+        if self.theta is not None and not 0 < self.theta < 90:
+            raise ValueError("HYDROS requires 0 < theta < 90 degrees")
+        for name in ("beta", "tau", "Tpar_Tperp", "gam", "nb"):
+            value = getattr(self, name)
+            if not np.isfinite(value) or value <= 0:
+                raise ValueError(f"{name} must be finite and positive")
+        if not np.isfinite(self.eta) or self.eta < 0:
+            raise ValueError("eta must be finite and nonnegative")
+        for name, value in zip(("kperp", "kpar"), self.thermal_wavevector):
+            if not np.isfinite(value) or value <= 0:
+                raise ValueError(f"{name} must be finite and positive")
+
+    @property
+    def length_scale(self):
+        return np.sqrt(self.beta) if self.normalization == 1 else 1.
+
+    @property
+    def thermal_wavevector(self):
+        """Components in parallel thermal gyroradius units."""
+        scale = self.length_scale
+        if self.k is None:
+            return self.kperp * scale, self.kpar * scale
+        # Degree-aware functions resolve the small complement near 90°.
+        k = self.k * scale
+        return k * sindg(self.theta), k * cosdg(self.theta)
+
+    @property
+    def frequency_scale(self):
+        """Multiplier from thermal to requested complex frequency."""
+        return self.thermal_wavevector[1] if self.normalization == 1 else 1.
 
     def internal(self):
-        mode = 1 if self.k is None else 2
-        return internal_parameters([mode, self.kperp, self.kpar, self.beta, self.tau,
-                                    self.Tpar_Tperp, self.gam, self.eta, self.nb,
-                                    self.theta, self.k], self.normalization)
+        """Export the legacy positional representation, in thermal units."""
+        polar = self.k is not None
+        x, p = (None, None) if polar else self.thermal_wavevector
+        k = self.k * self.length_scale if polar else None
+        return [2 if polar else 1, x, p, self.beta, self.tau, self.Tpar_Tperp,
+                self.gam, self.eta, self.nb, self.theta, k], self.frequency_scale
 
 
 @dataclass(frozen=True)
@@ -85,44 +118,6 @@ class Root:
     @property
     def density_over_bz(self):
         return self.polarization[2]/self.polarization[1] if self.ratios_valid else complex(np.nan, np.nan)
-
-
-def _validate(beta, tau, ratio, x, z, gam, eta, nb):
-    for name, value in (("beta", beta), ("tau", tau), ("Tpar_Tperp", ratio),
-                        ("kperp", x), ("kpar", z), ("gam", gam)):
-        if not np.isfinite(value) or value <= 0:
-            raise ValueError(f"{name} must be finite and positive")
-    if not np.isfinite(eta) or eta < 0:
-        raise ValueError("eta must be finite and nonnegative")
-    if not isinstance(nb, (int, np.integer)) or nb < 1:
-        raise ValueError("nb must be a positive integer")
-
-
-def wavevector(params):
-    if params[0] == 2:
-        if not 0 < params[9] < 90:
-            raise ValueError("HYDROS requires 0 < theta < 90 degrees")
-        # Degree-aware functions resolve the small complement near 90°.
-        angle = float(params[9])
-        return params[10] * sindg(angle), params[10] * cosdg(angle)
-    if params[0] != 1:
-        raise ValueError("wavevector_mode must be 1 or 2")
-    return params[1], params[2]
-
-
-def internal_parameters(params, normalization):
-    """Return a validated copy and the multiplier from internal to user frequency."""
-    if normalization not in (1, 2):
-        raise ValueError("normalization must be 1 or 2")
-    p = list(params)
-    x, z = wavevector(p)
-    _validate(*p[3:6], x, z, *p[6:9])
-    if normalization == 2:
-        return p, 1.
-    # rho_parallel / d_i = sqrt(beta_parallel). eta always uses thermal units.
-    for index in ((1, 2) if p[0] == 1 else (10,)):
-        p[index] = p[index] * np.sqrt(p[3])
-    return p, wavevector(p)[1]
 
 
 def _response(z):
@@ -251,11 +246,12 @@ def _matrix(w, beta, tau, A, x, p, gam, eta, gs, omit=None):
 
 class _System:
     """One set of physical inputs and its fixed Bessel band."""
-    def __init__(self, params):
-        self.x, self.p = wavevector(params)
-        self.beta, self.tau, self.A, self.gam, self.eta, cap = params[3:9]
+    def __init__(self, plasma):
+        self.x, self.p = plasma.thermal_wavevector
+        self.beta, self.tau, self.A = plasma.beta, plasma.tau, plasma.Tpar_Tperp
+        self.gam, self.eta = plasma.gam, plasma.eta
         self.b = self.x**2/(2*self.A)
-        self.gs = _bessel_band(self.b, cap)
+        self.gs = _bessel_band(self.b, plasma.nb)
 
     def matrix(self, w, omit=None):
         return _matrix(w, self.beta, self.tau, self.A, self.x, self.p,
@@ -434,9 +430,9 @@ def _solve(system, seed, log=None):
 
 def solve(plasma, start):
     """Solve near a complex seed in the plasma's selected frequency units."""
-    params, factor = plasma.internal()
+    factor = plasma.frequency_scale
     try:
-        result = _solve(_System(params), complex(start)/factor)
+        result = _solve(_System(plasma), complex(start)/factor)
     except ArithmeticError as exc:
         result = Root(complex(np.nan, np.nan), str(exc) or "numerical failure",
                       complex(np.nan, np.nan), 0, np.inf)
@@ -445,20 +441,20 @@ def solve(plasma, start):
 
 def matrix(plasma, frequency):
     """Raw 3x3 matrix at the supplied frequency, without changing any state."""
-    params, factor = plasma.internal()
-    return _System(params).matrix(complex(frequency)/factor)
+    factor = plasma.frequency_scale
+    return _System(plasma).matrix(complex(frequency)/factor)
 
 
 def dispersion_map(plasma, real, imag, *, scaled=False, log=None):
     """Return a complex frequency grid and determinant magnitudes, shape (ny, nx)."""
-    params, factor = plasma.internal()
+    factor = plasma.frequency_scale
     x, y = _real_array(real), _real_array(imag)
     if any(v.ndim != 1 or not v.size or not np.all(np.isfinite(v)) for v in (x, y)):
         raise ValueError("Map axes must be nonempty finite vectors")
     grid = x[None, :] + 1j*y[:, None]
     values = np.full(grid.shape, np.nan)
     try:
-        system = _System(params)
+        system = _System(plasma)
     except ArithmeticError as exc:
         if log is not None:
             print("Map setup failed:", exc, file=log)
@@ -488,13 +484,12 @@ def init(params, outfile_obj):
 
 
 def init_params(params, silent=False):
-    internal_parameters(params, 2)
+    from_parameters(params, 2)
 
 
 def _dispersion_matrix(omega, beta, tau, Tpar_Tperp, kperp, kpar, gam, eta, nb, theta, k):
-    _validate(beta, tau, Tpar_Tperp, kperp, kpar, gam, eta, nb)
-    return _matrix(omega, beta, tau, Tpar_Tperp, kperp, kpar, gam, eta,
-                   _bessel_band(kperp**2/(2*Tpar_Tperp), nb))
+    plasma = Plasma(beta, tau, Tpar_Tperp, gam, eta, nb, kperp=kperp, kpar=kpar)
+    return matrix(plasma, omega)
 
 
 def dispersion_relation_analytical(*args, **kwargs):
@@ -507,7 +502,7 @@ DR = dispersion_relation_analytical
 
 
 def DR_point(params, x, normalized=False):
-    system = _System(internal_parameters(params, 2)[0])
+    system = _System(from_parameters(params, 2))
     w = complex(*x)
     if normalized and w.imag < -20:
         return np.inf
@@ -520,7 +515,7 @@ def DR_Solve(params, start):
     """Legacy six-tuple, always in internal units, with the scaled residual."""
     global mat
     log = _legacy_log.get()
-    system = _System(internal_parameters(params, 2)[0])
+    system = _System(from_parameters(params, 2))
     result = _solve(system, complex(*start), log)
     if not result.success:
         if log is not None:
@@ -531,14 +526,26 @@ def DR_Solve(params, start):
             result.density_over_bz, 1, result.residual)
 
 
-def from_parameters(params, normalization):
-    if params[0] == 1:
-        wave = dict(kperp=params[1], kpar=params[2])
-    elif params[0] == 2:
-        wave = dict(k=params[10], theta=params[9])
-    else:
+def legacy_settings(params, normalization):
+    """Translate the legacy list once, before applying scan overrides."""
+    mode, x, p, beta, tau, ratio, gam, eta, nb, theta, k = params
+    return dict(wavevector_mode=mode, kperp=x, kpar=p, beta=beta, tau=tau,
+                Tpar_Tperp=ratio, gam=gam, eta=eta, nb=nb, theta=theta,
+                k=k, normalization=normalization)
+
+
+def from_settings(settings):
+    """Use only the active wavevector and let Plasma supply its defaults."""
+    mode = settings.get('wavevector_mode', 2)
+    if mode not in (1, 2):
         raise ValueError("wavevector_mode must be 1 or 2")
-    return Plasma(*params[3:9], **wave, normalization=normalization)
+    inactive = ('theta', 'k') if mode == 1 else ('kperp', 'kpar')
+    return Plasma(**{f.name: settings[f.name] for f in fields(Plasma)
+                     if f.name in settings and f.name not in inactive})
+
+
+def from_parameters(params, normalization):
+    return from_settings(legacy_settings(params, normalization))
 
 
 def PlotDR2d(params, np=(100, 100), cntr=(0, -1), raxis=3., iaxis=3.,
@@ -549,4 +556,4 @@ def PlotDR2d(params, np=(100, 100), cntr=(0, -1), raxis=3., iaxis=3.,
     imag = linspace(cntr[1]-iaxis/2, cntr[1]+iaxis/2, np[1])
     with open(outfilename, 'w') as log:
         print("Raw determinant map:", np, "normalization:", normalization, file=log)
-        return dispersion_map(plasma, real, imag)
+        return dispersion_map(plasma, real, imag, log=log)

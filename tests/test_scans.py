@@ -65,6 +65,25 @@ def test_fixed_k_angle_scan_in_both_normalizations(tmp_path):
     np.testing.assert_allclose(external, internal, rtol=2e-7, atol=1e-10)
 
 
+@pytest.mark.filterwarnings("error:.*poorly conditioned.*")
+def test_tightly_spaced_angle_predictor():
+    angles = 89.999 + 1e-6 * np.arange(5)
+    plasma = hydros.Plasma(k=.01, theta=angles[0], nb=64)
+    track = hydros.scan(plasma, 1., 'theta', angles)
+    assert track.complete
+    reverse = hydros.scan(plasma, track.frequency[-1], 'theta', angles[::-1])
+    assert reverse.complete
+    np.testing.assert_allclose(track.frequency, reverse.frequency[::-1], atol=1e-11, rtol=0)
+
+
+def test_prediction_across_extremely_uneven_spacing():
+    plasma = hydros.Plasma(k=.1, theta=60., nb=64)
+    track = hydros.scan(plasma, 1., 'eta', [0., 1e-200, 2e-200, .01])
+    direct = hydros.scan(plasma, 1., 'eta', [0., .01], method='default')
+    assert track.complete and direct.complete
+    assert abs(track.frequency[-1] - direct.frequency[-1]) < 1e-11
+
+
 def test_rectangular_lists_in_component_mode(tmp_path):
     grid = scan(tmp_path, scan_type='2d', wavevector_mode=1, scanvar='kperp',
                 scan_list1=[.05, .06, .07], scanvar2='kpar', nval2=2,

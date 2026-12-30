@@ -88,18 +88,13 @@ def _axis(p, second=False):
 
 
 def _prepare(p):
-    mode = p.get('wavevector_mode', 2)
-    norm = p.get('normalization', 2)
-    params = [mode, p.get('kperp'), p.get('kpar'), p.get('beta', 1.), p.get('tau', 1.),
-              p.get('Tpar_Tperp', 1.), p.get('gam', 1.), p.get('eta', 0.), p.get('nb', 2000),
-              p.get('theta'), p.get('k')]
     kind = p.get('scan_type', '1d')
     if kind == 'DR-map':
-        return dr.from_parameters(params, norm), None
+        return dr.from_settings(p), None
     if kind not in ('1d', '2d'):
         raise ValueError("scan_type must be 1d, 2d or DR-map")
     second = _axis(p, True) if kind == '2d' or p.get('scan_list2') else (None, 0, None, 0, [])
-    return scans.prepare_scan(params, _axis(p), second, kind, norm)
+    return scans.prepare_grid(p, _axis(p), second, kind)
 
 
 def _revision():
@@ -200,12 +195,12 @@ def _run(args):
     paths = _outputs(args, p, is_map)
     norm = plasma.normalization
     ku, wu = ('k d_i', 'Omega_ci') if norm == 1 else ('k rho_i_parallel', 'k_parallel v_ti_parallel')
-    first, factor = plasma.internal()
+    factor = plasma.frequency_scale
     print(f"Normalization {norm}: {ku}; frequency and signed growth in {wu}")
     active = {key: value for key, value in asdict(plasma).items() if value is not None}
     print("First state:", ", ".join(f"{key}={value:g}" for key, value in active.items()
                                    if key != 'normalization'))
-    x, z = dr.wavevector(first)
+    x, z = plasma.thermal_wavevector
     print(f"Internal (kperp, kpar) rho_i_parallel: ({x:.10g}, {z:.10g})")
     meta = dict(input=p, first_state=asdict(plasma), k_units=ku, frequency_unit=wu,
                 eta_unit='rho_i_parallel^2 Omega_ci', revision=_revision(),

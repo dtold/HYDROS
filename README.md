@@ -190,8 +190,11 @@ Use `matrix` for independent evaluations.
   Resampling a paired path requires strictly monotone first coordinates; the
   second variable is interpolated as a function of the first.
 - `method='default'` starts from the previous thermal frequency. `predict`
-  extrapolates from up to three prior points on the same row. A repeated point
-  reuses its root. If the prediction fails, HYDROS tries the previous frequency
+  extrapolates from up to three prior points on the same row. The fit uses
+  offsets from the latest point scaled by the local span. If the fit is
+  singular or the prediction is nonfinite, the previous thermal frequency
+  serves as the seed. A repeated point reuses its root.
+  If the solve fails, HYDROS tries the previous frequency
   in cyclotron units (useful near a Bernstein harmonic) and in thermal units.
   The `-ldr` suffix adds a fallback seed with 25% less damping; it never
   biases an already successful prediction or reduces growth.
