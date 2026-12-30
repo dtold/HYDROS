@@ -1,33 +1,72 @@
-# Author: Jonathan Cookmeyer, Daniel Told
-# Summer 2015
+"""Analytical HYDROS response and single-point solves. Internal units: rho_i||, k|| v_ti||."""
+# Jonathan Cookmeyer and Daniel Told, Summer 2015
+from contextvars import ContextVar
+from dataclasses import dataclass, replace
 
-from __future__ import division,absolute_import,print_function,unicode_literals #for Python 2.7
-
-#from pylab import *
-from scipy.special import wofz,ive
-from scipy.optimize import root
-
-from numpy import tile,linspace,repeat,empty,sqrt,pi
-from numpy.linalg import det
-#from matplotlib.pyplot import contourf,colorbar,show
-#import matplotlib.pyplot as plt
 import numpy as np
+from numpy.linalg import det
+from scipy.optimize import root
+from scipy.special import ive, wofz
 
-#Define plasma dispersion function (scaling factor 1j*sqrt(pi) is multiplied separately
-#for performance reasons)
-def Z(zeta):
-    return wofz(zeta)
 
-#Initialize some variables only once
-def init(params,outfile_obj):
-    global first, first_info, sqrtpi1j, outfile, warned_Bessel
-    #make outfile global for this module
-    outfile=outfile_obj
-    first=True
-    first_info=[]
+@dataclass(frozen=True)
+class Plasma:
+    """One bi-Maxwellian ion population, fluid electrons and an oblique wavevector.
 
-    sqrtpi1j=1j*sqrt(pi)
-    warned_Bessel=0.
+    Supply either (k, theta in degrees) or (kperp, kpar). Normalization 1
+    uses d_i and Omega_ci; 2 uses rho_i_parallel and k_parallel v_ti_parallel.
+    """
+    beta: float = 1.
+    tau: float = 1.
+    Tpar_Tperp: float = 1.
+    gam: float = 1.
+    eta: float = 0.
+    nb: int = 2000
+    k: float = None
+    theta: float = None
+    kperp: float = None
+    kpar: float = None
+    normalization: int = 2
+
+    def __post_init__(self):
+        supplied = tuple(v is not None for v in (self.k, self.theta, self.kperp, self.kpar))
+        if supplied not in ((True, True, False, False), (False, False, True, True)):
+            raise ValueError("Supply either k and theta or kperp and kpar")
+        self.internal()
+
+    def internal(self):
+        mode = 1 if self.k is None else 2
+        return internal_parameters([mode, self.kperp, self.kpar, self.beta, self.tau,
+                                    self.Tpar_Tperp, self.gam, self.eta, self.nb,
+                                    self.theta, self.k], self.normalization)
+
+
+@dataclass(frozen=True)
+class Root:
+    """Frequency and diagnostics. Complex ratios are NaN if dBz is unresolved."""
+    frequency: complex
+    status: str
+    residual: complex
+    harmonics_used: int
+    harmonic_error: float
+    singular_value: float = np.nan
+    polarization: tuple = ()
+    ratios_valid: bool = False
+    polished: bool = False
+    normalization: int = 2
+
+    @property
+    def success(self):
+        return self.status == "accepted"
+
+    @property
+    def by_over_bz(self):
+        return self.polarization[0]/self.polarization[1] if self.ratios_valid else complex(np.nan, np.nan)
+
+    @property
+    def density_over_bz(self):
+        return self.polarization[2]/self.polarization[1] if self.ratios_valid else complex(np.nan, np.nan)
+
 
 def _validate(beta, tau, ratio, x, z, gam, eta, nb):
     for name, value in (("beta", beta), ("tau", tau), ("Tpar_Tperp", ratio),
@@ -44,7 +83,7 @@ def wavevector(params):
     if params[0] == 2:
         if not 0 < params[9] < 90:
             raise ValueError("HYDROS requires 0 < theta < 90 degrees")
-        angle = params[9] * pi / 180
+        angle = params[9] * np.pi / 180
         return params[10] * np.sin(angle), params[10] * np.cos(angle)
     if params[0] != 1:
         raise ValueError("wavevector_mode must be 1 or 2")
@@ -64,25 +103,6 @@ def internal_parameters(params, normalization):
     for index in ((1, 2) if p[0] == 1 else (10,)):
         p[index] *= np.sqrt(p[3])
     return p, wavevector(p)[1]
-
-
-def init_params(params,silent=False):
-    global kperp,kpar,beta,tau,Tpar_Tperp,gam,eta,nb,theta,k,first
-    first=True
-    wavevector_mode=params[0]
-    kperp, kpar = wavevector(params)
-    _validate(*params[3:6], kperp, kpar, *params[6:9])
-    beta=params[3]
-    tau=params[4]
-    Tpar_Tperp=params[5]
-    gam=params[6] #1 or 5/3
-    eta=params[7]
-    # discretization parameters
-    nb=params[8] #how far to take sum
-    theta=params[9]
-    k=params[10]
-    if wavevector_mode==2:
-        if not silent: print('Running with k_par=%7.4g and k_perp=%7.4g.' %(kpar,kperp),file=outfile)
 
 
 def _response(z):
@@ -128,8 +148,11 @@ def _harmonic_error(gs, b, w, p):
     mass = gs[0] + 2*np.sum(gs[1:-1])
     moment = 2*np.sum(n*n*gs[1:-1])/b
     edge = gs[cap] + (cap + 1)**2 * gs[cap+1]/b
-    if w.imag < 0 and edge:
+    if edge:
+        # Even a real omitted resonance can amplify its tiny Bessel weight
+        # through w*Z. A lower-half-plane pole can also grow exponentially.
         distance = max(0., (cap + 1)/p - abs(w.real))
+        edge *= max(1., abs(w) / (1 + distance))
         if distance < -w.imag:
             edge *= np.exp(w.imag**2 - distance**2)
     return max(abs(1-mass), abs(1-moment), edge)
@@ -198,61 +221,39 @@ def _matrix(w, beta, tau, A, x, p, gam, eta, gs):
     return np.array([[M, N, O], [P, Q, R], [S, T, U]])
 
 
-def _dispersion_matrix(omega,beta,tau,Tpar_Tperp,kperp,kpar,gam,eta,nb,theta,k):
-    global mat
-    gs = _bessel_band(kperp**2/(2*Tpar_Tperp), nb)
-    mat = _matrix(omega, beta, tau, Tpar_Tperp, kperp, kpar, gam, eta, gs)
-    return mat
+class _System:
+    """One set of physical inputs and its fixed Bessel band."""
+    def __init__(self, params):
+        self.x, self.p = wavevector(params)
+        self.beta, self.tau, self.A, self.gam, self.eta, cap = params[3:9]
+        self.b = self.x**2/(2*self.A)
+        self.gs = _bessel_band(self.b, cap)
 
+    def matrix(self, w):
+        return _matrix(w, self.beta, self.tau, self.A, self.x, self.p,
+                       self.gam, self.eta, self.gs)
 
-def dispersion_relation_analytical(omega,beta,tau,Tpar_Tperp,kperp,kpar,gam,eta,nb,theta,k):
-    _validate(beta, tau, Tpar_Tperp, kperp, kpar, gam, eta, nb)
-    return det(_dispersion_matrix(omega,beta,tau,Tpar_Tperp,kperp,kpar,gam,eta,nb,theta,k))
+    def scaled(self, w):
+        invalid = complex(np.nan, np.nan), None, None
+        if not np.isfinite(w) or w.imag < -20:
+            return invalid
+        try:
+            # Exploratory steps can overflow the plasma dispersion function.
+            with np.errstate(all='ignore'):
+                raw = self.matrix(w)
+                norms = np.linalg.norm(raw, axis=1)
+                if not np.all(np.isfinite(norms)) or np.any(norms == 0):
+                    return invalid
+                scaled = raw / norms[:, None]
+                return det(scaled), scaled, norms
+        except (FloatingPointError, OverflowError, ZeroDivisionError):
+            return invalid
 
-
-def DR(*arg):
-    return dispersion_relation_analytical(*arg)
-
-
-def _normalized(omega):
-    """Return the row-scaled determinant and the very same matrix for the SVD."""
-    invalid = complex(np.nan, np.nan), None
-    if not np.isfinite(omega) or omega.imag < -20:
-        return invalid
-    try:
-        # Exploratory steps can overflow the plasma dispersion function.
-        with np.errstate(all='ignore'):
-            matrix = _dispersion_matrix(omega, beta, tau, Tpar_Tperp, kperp,
-                                        kpar, gam, eta, nb, theta, k)
-            norms = np.linalg.norm(matrix, axis=1)
-            if not np.all(np.isfinite(norms)) or np.any(norms == 0):
-                return invalid
-            scaled = matrix / norms[:, None]
-            return det(scaled), scaled
-    except (FloatingPointError, OverflowError, ZeroDivisionError):
-        return invalid
-
-
-def DR_RF(x):
-    residual, _ = _normalized(complex(*x))
-    if not np.isfinite(residual):
-        return [1e9, 1e9]
-    return [residual.real, residual.imag]
-
-
-def DR_1d(x):
-	omega=x
-	out=DR(omega,beta,tau,Tpar_Tperp,kperp,kpar,gam,eta,nb,theta,k)
-	return out.real
-
-def DR_point(params, x, normalized=False):
-    """Magnitude of the raw determinant, or the scaled one for recovery probes."""
-    init_params(params, True)
-    omega = complex(*x)
-    if normalized:
-        residual, _ = _normalized(omega)
-        return abs(residual) if np.isfinite(residual) else np.inf
-    return abs(DR(omega,beta,tau,Tpar_Tperp,kperp,kpar,gam,eta,nb,theta,k))
+    def objective(self, x):
+        residual = self.scaled(complex(*x))[0]
+        if not np.isfinite(residual):
+            return [1e9, 1e9]
+        return [residual.real, residual.imag]
 
 
 def _local_zero(omega, value, norms, matrix_at):
@@ -262,7 +263,9 @@ def _local_zero(omega, value, norms, matrix_at):
     a small square, with its zero near the candidate (not a flat trough).
     This is a numerical resolution check, not a proof of uniqueness.
     """
-    step = 1e-6 * max(1., abs(omega))
+    # Do not let a large real frequency put the imaginary probes many
+    # thermal resonance widths away from the candidate.
+    step = min(.01, 1e-6 * max(1., abs(omega)))
     directions = np.array([1., 1j, -1., -1j])
     try:
         with np.errstate(all='ignore'):
@@ -278,102 +281,162 @@ def _local_zero(omega, value, norms, matrix_at):
     return np.max(abs(ring - value - slope * directions)) <= .1 * abs(slope)
 
 
-def DR_Solve(params, start):
-    """Solve for a complex frequency; the last return value is the scaled residual."""
-    init_params(params)
-    initial = np.asarray(start, dtype=float)
-    if initial.shape != (2,) or not np.all(np.isfinite(initial)):
-        raise ValueError("start must be a finite [frequency, growth rate] pair")
-    scale = max(abs(complex(*initial)), 1.)
+def _solve(system, seed, log=None):
+    """Solve in internal units. No shared mutable state or implicit files."""
+    if not np.isfinite(seed):
+        raise ValueError("Initial frequency must be finite")
+    scale = max(abs(seed), 1.)
+    initial = np.array([seed.real, seed.imag]) / scale
     for attempt in range(2):
-        solution = root(lambda x: DR_RF(x * scale), initial / scale,
+        solution = root(lambda x: system.objective(x * scale), initial,
                         method='hybr', tol=1e-11)
-        omega = complex(*solution.x) * scale
-        residual, matrix = _normalized(omega)
+        w = complex(*solution.x) * scale
+        residual, scaled, norms = system.scaled(w)
+        if log is not None:
+            print("Candidate:", w, "row-normalized residual:", residual,
+                  "evaluations:", solution.nfev, solution.message, file=log)
         if solution.success and abs(residual) <= 1e-10:
             break
         if attempt or not np.isfinite(residual) or abs(residual) > 1e-6:
             break
-        print("Retrying from nearby candidate", omega, file=outfile)
-        initial = solution.x * scale
-    failure = None, None, None, None, 0, residual
-    print("Solver:", solution.message, "evaluations:", solution.nfev, file=outfile)
-    print("Candidate:", omega, "row-normalized residual:", residual, file=outfile)
-    if not solution.success or not np.isfinite(residual) or abs(residual) > 1e-10:
-        print("Rejected: solver or normalized residual check failed", file=outfile)
-        return failure
+        initial = solution.x
 
-    b = kperp*kperp/(2*Tpar_Tperp)
-    gs = _bessel_band(b, nb)
-    tail = _harmonic_error(gs, b, omega, kpar)
-    print("Maximum harmonic:",len(gs)-2,"tail indicator:",tail,file=outfile)
+    tail = _harmonic_error(system.gs, system.b, w, system.p) if scaled is not None else np.inf
+    result = Root(complex(np.nan, np.nan), "unresolved", residual, len(system.gs)-2,
+                  tail, polished=bool(attempt))
+    if log is not None:
+        print("Maximum harmonic:", result.harmonics_used, "tail indicator:", tail, file=log)
+    if scaled is None or not np.isfinite(residual):
+        return result
     if not np.isfinite(tail) or tail > 1e-12:
-        print("Rejected: insufficient harmonic cap; increase nb",file=outfile)
-        return failure
+        return replace(result, status="insufficient harmonics: increase nb")
+    if not solution.success or abs(residual) > 1e-10:
+        return result
+    if not _local_zero(w, residual, norms, system.matrix):
+        return replace(result, status="no resolved local zero")
 
-    def matrix_at(w):
-        return _dispersion_matrix(w, beta, tau, Tpar_Tperp, kperp, kpar,
-                                  gam, eta, nb, theta, k)
-
-    global mat
-    candidate = mat
-    resolved = _local_zero(omega, residual, np.linalg.norm(candidate, axis=1), matrix_at)
-    mat = candidate
-    if not resolved:
-        print("Rejected: no resolved local zero", file=outfile)
-        return failure
-
-    # Last row of V^H, conjugated, is the unit right singular vector for
-    # the smallest singular value. Row scaling preserves the null space.
+    # Last row of V^H, conjugated, is the unit right singular vector.
     try:
-        _, singular_values, vh = np.linalg.svd(matrix)
+        _, singular_values, vh = np.linalg.svd(scaled)
     except np.linalg.LinAlgError:
-        print("Could not resolve the mode polarization", file=outfile)
-        return failure
-    print("Smallest singular value:", singular_values[-1], file=outfile)
-    # A small determinant can reflect two moderately small singular values.
-    # Require the unit polarization itself to satisfy the scaled equations.
+        return replace(result, status="polarization SVD failed")
+    result = replace(result, singular_value=singular_values[-1])
     if singular_values[-1] > 1e-10:
-        print("Rejected: polarization residual too large", file=outfile)
-        return failure
+        return replace(result, status="polarization residual too large")
     vector = vh[-1].conj()
+    reliable = True
     if abs(vector[2]) > .99:
         # In a nearly parallel acoustic mode a tiny density-equation
-        # residual can swamp Bz. Solve the transverse equations at unit
-        # density, then verify the resulting vector against all three rows.
-        transverse = np.cross(matrix[0], matrix[1])
+        # residual can swamp Bz. Use the transverse equations at unit
+        # density and verify the resulting vector against all three rows.
+        transverse = np.cross(scaled[0], scaled[1])
         norm = np.linalg.norm(transverse)
-        if norm and np.linalg.norm(matrix @ (transverse/norm)) <= 1e-10:
+        reliable = bool(norm and np.linalg.norm(scaled @ (transverse/norm)) <= 1e-10)
+        if reliable:
             vector = transverse/norm
-    by, bz, density = vector
-    if abs(bz) <= 1e-14:
-        print("Frequency resolved but dBz ratios are unreliable", file=outfile)
-        return omega.real, omega.imag, np.nan, np.nan, 1, residual
-    return omega.real, omega.imag, by / bz, density / bz, 1, residual
+    return replace(result, frequency=w, status="accepted", polarization=tuple(vector),
+                   ratios_valid=bool(reliable and abs(vector[1]) > 1e-14))
 
 
-def PlotDR2d(params,np=(100,100),cntr=[0,-1],raxis=3.,iaxis=3.,outfilename='output.log', normalization=2):
-    global kperp,beta,nb,theta,first
-    params, factor = internal_parameters(params, normalization)
-    outfile=open(outfilename,'w')
-    init(params,outfile)
-    init_params(params)
-
-    xmin = cntr[0] - raxis/2; xmax = cntr[0] + raxis/2
-    ymin = cntr[1] - iaxis/2; ymax = cntr[1] + iaxis/2
-    arr1 = tile(linspace(xmin, xmax, np[0]), np[1])
-    arr2 = repeat(linspace(ymin, ymax, np[1]), np[0])
-    omega_out = (arr1 + 1j * arr2).reshape(np[1], np[0])
-    omega = (arr1 + 1j * arr2)
+def solve(plasma, start):
+    """Solve near a complex seed in the plasma's selected frequency units."""
+    params, factor = plasma.internal()
+    result = _solve(_System(params), complex(start)/factor)
+    return replace(result, frequency=result.frequency*factor, normalization=plasma.normalization)
 
 
-    DR2d=empty((np[0]*np[1]),dtype=float)
-    for i in range((np[0]*np[1])):
-        if (i % np[0])==0:
-            print('Computing line ', int(i/np[0])+1, 'of', np[1],file=outfile)
-            outfile.flush()
-        DR2d[i] = abs(DR(omega[i]/factor,beta,tau,Tpar_Tperp,kperp,kpar,gam,eta,nb,theta,k))
-    outfile.close()
-    DRout = DR2d.reshape(np[1], np[0])
+def matrix(plasma, frequency):
+    """Raw 3x3 matrix at the supplied frequency, without changing any state."""
+    params, factor = plasma.internal()
+    return _System(params).matrix(complex(frequency)/factor)
 
-    return omega_out,DRout
+
+def dispersion_map(plasma, real, imag, *, scaled=False):
+    """Return a complex frequency grid and determinant magnitudes, shape (ny, nx)."""
+    params, factor = plasma.internal()
+    system = _System(params)
+    x, y = np.asarray(real, dtype=float), np.asarray(imag, dtype=float)
+    if any(v.ndim != 1 or not v.size or not np.all(np.isfinite(v)) for v in (x, y)):
+        raise ValueError("Map axes must be nonempty finite vectors")
+    grid = x[None, :] + 1j*y[:, None]
+    values = np.empty(grid.shape)
+    for index, frequency in np.ndenumerate(grid):
+        w = frequency/factor
+        if w.imag < -20 or _harmonic_error(system.gs, system.b, w, system.p) > 1e-12:
+            values[index] = np.nan
+        else:
+            values[index] = abs(system.scaled(w)[0] if scaled else det(system.matrix(w)))
+    return grid, values
+
+
+# Legacy standalone API used by FIDEL-EM. The new API above reads neither
+# the last exported matrix nor the optional per-context legacy log.
+_legacy_log = ContextVar("hydros_log", default=None)
+
+
+def init(params, outfile_obj):
+    _legacy_log.set(outfile_obj)
+
+
+def init_params(params, silent=False):
+    internal_parameters(params, 2)
+
+
+def _dispersion_matrix(omega, beta, tau, Tpar_Tperp, kperp, kpar, gam, eta, nb, theta, k):
+    _validate(beta, tau, Tpar_Tperp, kperp, kpar, gam, eta, nb)
+    return _matrix(omega, beta, tau, Tpar_Tperp, kperp, kpar, gam, eta,
+                   _bessel_band(kperp**2/(2*Tpar_Tperp), nb))
+
+
+def dispersion_relation_analytical(*args, **kwargs):
+    global mat
+    mat = _dispersion_matrix(*args, **kwargs)
+    return det(mat)
+
+
+DR = dispersion_relation_analytical
+
+
+def DR_point(params, x, normalized=False):
+    system = _System(internal_parameters(params, 2)[0])
+    w = complex(*x)
+    if normalized:
+        residual = system.scaled(w)[0]
+        return abs(residual) if np.isfinite(residual) else np.inf
+    return abs(det(system.matrix(w)))
+
+
+def DR_Solve(params, start):
+    """Legacy six-tuple, always in internal units, with the scaled residual."""
+    global mat
+    log = _legacy_log.get()
+    system = _System(internal_parameters(params, 2)[0])
+    result = _solve(system, complex(*start), log)
+    if not result.success:
+        if log is not None:
+            print("Rejected:", result.status, file=log)
+        return None, None, None, None, 0, result.residual
+    mat = system.matrix(result.frequency)
+    return (result.frequency.real, result.frequency.imag, result.by_over_bz,
+            result.density_over_bz, 1, result.residual)
+
+
+def from_parameters(params, normalization):
+    if params[0] == 1:
+        wave = dict(kperp=params[1], kpar=params[2])
+    elif params[0] == 2:
+        wave = dict(k=params[10], theta=params[9])
+    else:
+        raise ValueError("wavevector_mode must be 1 or 2")
+    return Plasma(*params[3:9], **wave, normalization=normalization)
+
+
+def PlotDR2d(params, np=(100, 100), cntr=(0, -1), raxis=3., iaxis=3.,
+             outfilename='output.log', normalization=2):
+    from numpy import linspace
+    plasma = from_parameters(params, normalization)
+    real = linspace(cntr[0]-raxis/2, cntr[0]+raxis/2, np[0])
+    imag = linspace(cntr[1]-iaxis/2, cntr[1]+iaxis/2, np[1])
+    with open(outfilename, 'w') as log:
+        print("Raw determinant map:", np, "normalization:", normalization, file=log)
+        return dispersion_map(plasma, real, imag)

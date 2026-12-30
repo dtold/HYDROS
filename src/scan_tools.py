@@ -1,9 +1,14 @@
 """Parameter grids and continuation of a single HYDROS mode."""
+from dataclasses import dataclass, replace
+
 import numpy as np
 from numpy.polynomial.polynomial import polyfit, polyval
 from scipy.interpolate import PchipInterpolator
 
-from dispersion import DR_Solve, DR_point, PlotDR2d, init, internal_parameters
+if __package__:
+    from . import dispersion as dr
+else:
+    import dispersion as dr
 
 
 PARAMETER = {'kperp': 1, 'kpar': 2, 'beta': 3, 'tau': 4, 'Tpar_Tperp': 5,
@@ -49,17 +54,52 @@ def setup_xarray(scan_list, scan_list2, scan_range, scan_range2, log, log2,
     return x, spline(x)
 
 
+@dataclass(frozen=True)
+class ScanResult:
+    """One row per completed requested point; no intermediate retries."""
+    variables: tuple
+    points: np.ndarray
+    roots: tuple
+    tracking: tuple
+    overlap: np.ndarray
+    normalization: int
+    requested: int
+    failure: str = ""
+    failed_point: tuple = ()
+
+    @property
+    def complete(self):
+        return len(self.roots) == self.requested
+
+    @property
+    def frequency(self):
+        return np.array([r.frequency for r in self.roots], dtype=complex)
+
+    @property
+    def by_over_bz(self):
+        return np.array([r.by_over_bz for r in self.roots], dtype=complex)
+
+    @property
+    def density_over_bz(self):
+        return np.array([r.density_over_bz for r in self.roots], dtype=complex)
+
+    def table(self):
+        """The traditional eight columns, but at full precision."""
+        second = self.points[:, 1] if len(self.variables) == 2 else np.zeros(len(self.points))
+        w, by, dn = self.frequency, self.by_over_bz, self.density_over_bz
+        return np.column_stack((self.points[:, 0], second, w.real, w.imag,
+                                by.real, by.imag, dn.real, dn.imag))
+
+
 def _predict(history, target, method):
-    """Extrapolate only along the current row, from at most three points."""
-    previous = history[-1][1]
-    guess = np.array(previous[:2])
+    guess = history[-1][1].frequency
     if method.startswith('predict') and len(history) > 1:
         x = [point[0] for point, result in history]
         if len(set(x)) == len(x):
-            values = [result[:2] for point, result in history]
+            values = [result.frequency for point, result in history]
             guess = polyval(target[0], polyfit(x, values, len(x) - 1))
-    if 'ldr' in method and guess[1] < 0:
-        guess[1] *= .75
+    if 'ldr' in method and guess.imag < 0:
+        guess = complex(guess.real, .75 * guess.imag)
     return guess
 
 
@@ -71,184 +111,215 @@ def _log_change(a, b):
     return abs(np.log10(abs(a)) - np.log10(abs(b)))
 
 
-def _polarization(result):
-    v = np.array([result[2], 1., result[3]])
-    return v / np.linalg.norm(v)
+def _overlap(result, previous):
+    return min(1., abs(np.vdot(result.polarization, previous.polarization)))
 
 
-def _continuous(result, history, dev_limit, cp_limit):
-    previous = history[-1][1]
-    w, old = complex(*result[:2]), complex(*previous[:2])
-    # Guard large changes in the complex frequency, including when both
-    # real parts vanish. Allow small absolute changes through marginality.
+def _continuous(result, previous, dev_limit, cp_limit):
+    w, old = result.frequency, previous.frequency
     if abs(w - old) > max(1e-3, .75 * max(abs(w), abs(old))):
         return False
     if _log_change(max(abs(w), 1e-3), max(abs(old), 1e-3)) > dev_limit:
         return False
-    overlap = abs(np.vdot(_polarization(result), _polarization(previous)))
+    overlap = _overlap(result, previous)
     if overlap < .5:
         return False
-    # Pure growth/decay branches can cross Bz=0. Require close agreement
-    # of the full vectors rather than testing ratios through that pole.
-    if max(abs(w.real), abs(old.real)) < 1e-3:
+    # Compare full vectors through a pole of the ratios, or on a
+    # nonpropagating branch. Never compare undefined (NaN) ratios.
+    if (not result.ratios_valid or not previous.ratios_valid or
+            max(abs(w.real), abs(old.real)) < 1e-3):
         return overlap >= .99
-
-    for a, b in zip(result[2:4], previous[2:4]):
+    for a, b in ((result.by_over_bz, previous.by_over_bz),
+                 (result.density_over_bz, previous.density_over_bz)):
         if _log_change(a, b) > dev_limit:
             return False
-        # A phase just below -pi is close to one just above +pi.
-        if abs(np.angle(a * b.conjugate())) >= cp_limit * 2 * np.pi:
+        if abs(np.angle(a * b.conjugate())) > cp_limit * 2 * np.pi:
             return False
     return True
 
 
-def _solve_step(params, guess, history, options, logfile, allow_rings):
+def _solve_step(system, guess, history, options, log, allow_rings):
     radius, dev_limit, cp_limit = options
+    previous = history[-1][1] if history else None
 
-    def attempt(start):
-        print("start =", start, file=logfile)
-        wr, wi, by, dn, success, _ = DR_Solve(params, start)
-        if not success:
-            return None
-        result = wr, wi, by, dn
-        if not history or _continuous(result, history, dev_limit, cp_limit):
-            return result
-        print("Rejected discontinuous root:", wr, wi, file=logfile)
-        return None
-
-    result = attempt(guess)
-    if result is None and history and not np.array_equal(guess, history[-1][1][:2]):
-        result = attempt(history[-1][1][:2])
-    if result is not None or not history or not radius or not allow_rings:
+    def attempt(seed):
+        if log is not None:
+            print("start =", seed, file=log)
+        result = dr._solve(system, seed, log)
+        if result.success and previous and not _continuous(result, previous, dev_limit, cp_limit):
+            if log is not None:
+                print("Rejected discontinuous root:", result.frequency, file=log)
+            return replace(result, status="ambiguous branch")
         return result
 
-    # Probe eight directions, then solve only from the best on each ring.
-    angles = np.arange(-4, 4) * np.pi / 4
-    directions = np.column_stack((np.cos(angles), np.sin(angles)))
+    result = attempt(guess)
+    if result.success or not previous:
+        return result, 'primary'
+    if guess != previous.frequency:
+        retry = attempt(previous.frequency)
+        if retry.success:
+            return retry, 'previous'
+        if retry.status == 'ambiguous branch':
+            result = retry
+    if not radius or not allow_rings:
+        return result, 'failed'
+
+    directions = np.exp(1j * np.arange(-4, 4) * np.pi / 4)
     for fraction in (0.1, 0.2, 0.5, 1.):
-        trials = guess + fraction * radius * np.linalg.norm(guess) * directions
-        scores = [DR_point(params, trial, normalized=True) for trial in trials]
-        best = np.argmin(scores)
-        if np.isfinite(scores[best]):
-            result = attempt(trials[best])
-            if result is not None:
-                return result
-    return None
+        trials = guess + fraction * radius * abs(guess) * directions
+        scores = np.array([abs(system.scaled(w)[0]) for w in trials])
+        if np.any(np.isfinite(scores)):
+            retry = attempt(trials[np.nanargmin(scores)])
+            if retry.success:
+                return retry, 'ring'
+            if retry.status == 'ambiguous branch':
+                result = retry
+    return result, 'failed'
 
 
-def HYDROS(params, start, scan1, scan2, log=1, method='default',
-           scan_options=(1., 1000., 1.), outfilename='output.log',
-           scanfilename='scan.log', scan_type='1d', normalization=1):
-    """Write requested points, returning the completed prefix only on failure."""
-    print('THIS IS HYDROS v1.0.0')
-    if scan_type == 'DR-map':
-        w, values = PlotDR2d(params, np=(800, 800), cntr=[1.5, -1.5],
-                             raxis=3., iaxis=3., outfilename=outfilename,
-                             normalization=normalization)
-        write_2d_scan('DR2d.log', w.real, w.imag, values)
-        return
+def _at(plasma, variables, point):
+    changes = dict(zip(variables, point))
+    if 'nb' in changes:
+        cap = changes['nb']
+        if not np.isfinite(cap) or not np.isclose(cap, round(cap), rtol=0):
+            raise ValueError("nb must be a positive integer")
+        changes['nb'] = round(cap)
+    return replace(plasma, **changes)
 
-    var, nx, bounds, log, values = scan1
-    var2, ny, bounds2, log2, values2 = scan2
-    x, y = setup_xarray(values, values2, bounds, bounds2, log, log2, nx, ny, scan_type)
-    variables = [var] if y is None else [var, var2]
-    if len(set(variables)) != len(variables):
+
+def scan_grid(plasma, axis, values, second=None, paired=False):
+    """Expand user-unit axes and validate all requested points before solving."""
+    x = np.asarray(values, dtype=float)
+    axes = [(axis, x)]
+    if second is not None:
+        axes.append((second[0], np.asarray(second[1], dtype=float)))
+    names = tuple(name for name, _ in axes)
+    if len(set(names)) != len(names):
         raise ValueError("The scan variables must be distinct")
-    if params[0] not in (1, 2) or normalization not in (1, 2):
-        raise ValueError("wavevector_mode and normalization must be 1 or 2")
-    incompatible = ('k', 'theta') if params[0] == 1 else ('kperp', 'kpar')
-    for name in variables:
-        if name not in PARAMETER or name in incompatible:
-            raise ValueError("Invalid scan variable for this wavevector_mode: " + name)
-    # Keep axes in user units; beta and k_parallel can both vary at each point.
-    points = np.column_stack([x] if y is None else [x, y])
+    for name, v in axes:
+        if name not in PARAMETER or getattr(plasma, name) is None:
+            raise ValueError("Invalid scan variable for this wavevector mode: " + name)
+        if v.ndim != 1 or not v.size:
+            raise ValueError("Scan axes must be nonempty vectors")
+    if paired and (second is None or len(x) != len(axes[1][1])):
+        raise ValueError("A paired path needs two equally long axes")
+    if second is not None and not paired:
+        y = axes[1][1]
+        points = np.column_stack((np.tile(x, len(y)), np.repeat(y, len(x))))
+    else:
+        points = np.column_stack([v for _, v in axes])
+    for i, point in enumerate(points):
+        try:
+            _at(plasma, names, point)
+        except ValueError as exc:
+            raise ValueError(f"Point {i+1}: {exc}") from exc
+    return names, points, len(x)
 
-    def parameters(point):
-        p = list(params)
-        for name, value in zip(variables, point):
-            if name == 'nb':
-                if not np.isfinite(value) or not np.isclose(value, round(value), rtol=0):
-                    raise ValueError("nb must be a positive integer")
-                value = round(value)
-            p[PARAMETER[name]] = value
-        return internal_parameters(p, normalization)
 
-    # Reject an invalid scan before truncating files or computing a partial result.
-    factors = [parameters(point)[1] for point in points]
-    initial = np.asarray(start, dtype=float) / factors[0]
+def scan(plasma, start, axis, values, *, second=None, paired=False,
+         method='predict', radius=1., dev_limit=.5, cp_limit=.3, log=None):
+    """Continue a mode on an explicit path or rectangular grid. No file I/O."""
+    grid = scan_grid(plasma, axis, values, second, paired)
+    return _track(plasma, complex(start), grid, method, (radius, dev_limit, cp_limit), log)
+
+
+def _track(plasma, start, grid, method, options, log):
+    names, points, width = grid
     depth = 3 if method.endswith('-bt') else 0
     if depth:
         method = method[:-3]
     if method not in ('default', 'predict', 'ldr', 'default-ldr', 'predict-ldr'):
         raise ValueError("Unknown tracking method: " + method)
+    if not np.isfinite(start) or not all(np.isfinite(v) and v >= 0 for v in options):
+        raise ValueError("Need a finite seed and finite nonnegative tracking options")
 
     def advance(point, history, remaining):
-        guess = _predict(history, point, method) if history else initial
-        result = _solve_step(parameters(point)[0], guess, history, scan_options, logfile,
-                             allow_rings=not remaining)
-        if result is not None or not history or not remaining:
-            return result
+        params, factor = _at(plasma, names, point).internal()
+        guess = _predict(history, point, method) if history else start/factor
+        result, kind = _solve_step(dr._System(params), guess, history, options,
+                                   log, allow_rings=not remaining)
+        if result.success or not history or not remaining:
+            return result, kind, factor
 
-        # Temporary midpoints must not alter the requested output grid, row
-        # offsets or predictor history if a retry fails.
         previous = history[-1][0]
         middle = (previous + point) / 2
-        if 'nb' in variables:
-            axis = variables.index('nb')
+        if 'nb' in names:
+            axis = names.index('nb')
             middle[axis] = round(middle[axis])
         if np.array_equal(middle, previous) or np.array_equal(middle, point):
-            return None
-        print("Backtracking via", middle, "to", point, file=logfile)
-        intermediate = advance(middle, history, remaining - 1)
-        if intermediate is None:
-            return None
-        return advance(point, history[-2:] + [(middle, intermediate)], remaining - 1)
+            return result, kind, factor
+        if log is not None:
+            print("Backtracking via", middle, "to", point, file=log)
+        intermediate, _, _ = advance(middle, history, remaining - 1)
+        if not intermediate.success:
+            return result, kind, factor
+        retry, _, _ = advance(point, history[-2:] + [(middle, intermediate)], remaining - 1)
+        return retry, 'backtrack', factor
 
-    omega = np.zeros(len(x))
-    gamma = np.zeros(len(x))
-    by = np.zeros(len(x), dtype=complex)
-    dn = np.zeros(len(x), dtype=complex)
-    history = []
-    with open(outfilename, 'w') as logfile, init_resultfile(scanfilename) as scanfile:
-        init(params, logfile)
-        for i, point in enumerate(points):
-            print('\r Computing index %d/%d.' % (i + 1, len(x)), end='', flush=True)
-            print("\nComputing index no.", i + 1, dict(zip(variables, point)), file=logfile)
-            row_start = i % nx == 0
-            if row_start and i:
-                # Take the vertical step from the first point of the previous
-                # row. Never extrapolate across the wrap in the fast axis.
-                history = [previous_row_start]
-            result = advance(point, history, depth)
-            if result is None:
-                print('\nLost root on index %d/%d, aborting scan.' % (i + 1, len(x)))
-                print("Error: Lost root at", point, "(unresolved or ambiguous branch)", file=logfile)
-                return (points[:i, 0], omega[:i], gamma[:i], by[:i], dn[:i],
-                        points[:i, 1] if y is not None else None)
-
-            omega[i], gamma[i], by[i], dn[i] = result
-            omega[i] *= factors[i]
-            gamma[i] *= factors[i]
-            if row_start:
-                previous_row_start = point, result
-                history = []
-            history = history[-2:] + [(point, result)]
-            write_result_to_scanfile(scanfile, x[i], 0. if y is None else y[i],
-                                     omega[i], gamma[i], by[i], dn[i])
-    print("\nScan complete.")
+    roots, tracking, overlaps, history = [], [], [], []
+    failure, failed_point = "", ()
+    for i, point in enumerate(points):
+        if log is not None:
+            print("\nComputing index no.", i + 1, dict(zip(names, point)), file=log)
+        if i and i % width == 0:
+            # Seed vertically from the previous row's first point.
+            history = [previous_row_start]
+        result, kind, factor = advance(point, history, depth)
+        if not result.success:
+            failure, failed_point = result.status, tuple(point)
+            if log is not None:
+                print("Error: Lost root at", point, failure, file=log)
+            break
+        overlaps.append(_overlap(result, history[-1][1]) if history else np.nan)
+        if i % width == 0:
+            previous_row_start = point, result
+            history = []
+        # Predictor history always uses internal units, including beta scans.
+        history = history[-2:] + [(point, result)]
+        roots.append(replace(result, frequency=result.frequency*factor,
+                             normalization=plasma.normalization))
+        tracking.append(kind)
+    return ScanResult(names, points[:len(roots)], tuple(roots), tuple(tracking),
+                      np.asarray(overlaps), plasma.normalization, len(points),
+                      failure, failed_point)
 
 
-def init_resultfile(resultfilepath):
-    file = open(resultfilepath, 'w')
-    file.write('#%15s %16s %16s %16s %16s %16s %16s %16s\n' %
-               ('var1', 'var2', 'omega', '-gamma', 'Re(dBy/dBz)', 'Im(dBy/dBz)',
-                'Re(dn/dBz)', 'Im(dn/dBz)'))
-    return file
+def HYDROS(params, start, scan1, scan2, log=1, method='default',
+           scan_options=(1., 1000., 1.), outfilename='output.log',
+           scanfilename='scan.log', scan_type='1d', normalization=1):
+    """Legacy file interface. Return the completed prefix only on failure."""
+    if scan_type == 'DR-map':
+        w, values = dr.PlotDR2d(params, np=(800, 800), cntr=[1.5, -1.5],
+                                raxis=3., iaxis=3., outfilename=outfilename,
+                                normalization=normalization)
+        write_2d_scan('DR2d.log', w.real, w.imag, values)
+        return
+    var, nx, bounds, log, values = scan1
+    var2, ny, bounds2, log2, values2 = scan2
+    x, y = setup_xarray(values, values2, bounds, bounds2, log, log2, nx, ny, scan_type)
+    # Legacy input files may contain placeholders for the scanned variables.
+    p = list(params)
+    for name, axis in zip((var, var2), (x, y)):
+        if axis is None:
+            continue
+        if name not in PARAMETER:
+            raise ValueError("Unknown scan variable: " + name)
+        p[PARAMETER[name]] = round(axis[0]) if name == 'nb' else axis[0]
+    plasma = dr.from_parameters(p, normalization)
+    names, points, _ = scan_grid(plasma, var, x, None if y is None else (var2, y), y is not None)
+    with open(outfilename, 'w') as logfile:
+        result = _track(plasma, complex(*start), (names, points, nx), method, scan_options, logfile)
+    write_scan(scanfilename, result)
+    if not result.complete:
+        return (x[:len(result.roots)], result.frequency.real, result.frequency.imag,
+                result.by_over_bz, result.density_over_bz,
+                None if y is None else y[:len(result.roots)])
 
 
-def write_result_to_scanfile(file, a, b, c, d, e, f):
-    file.write('%16.8e %16.8e %16.8e %16.8e %16.8e %16.8e %16.8e %16.8e\n' %
-               (a, b, c, d, e.real, e.imag, f.real, f.imag))
+def write_scan(path, result):
+    header = ('var1', 'var2', 'omega', 'gamma', 'Re(dBy/dBz)', 'Im(dBy/dBz)',
+              'Re(dn/dBz)', 'Im(dn/dBz)')
+    np.savetxt(path, result.table(), fmt='%16.8e', header=' '.join(header))
 
 
 def write_2d_scan(file, w, g, DR):

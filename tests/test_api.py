@@ -1,0 +1,57 @@
+"""The importable API has no dependence on the working directory or last solve."""
+from dataclasses import replace
+import io
+
+import numpy as np
+import pytest
+
+import hydros
+from src import dispersion as dr
+
+
+def test_repeated_direct_calls_ignore_previous_parameters():
+    p = [1, .43, .2, 1., 1., 1., 1., 0., 80, 0, 0]
+    dr.init(p, io.StringIO())
+    dr.init_params(p)
+    for x, cap, ratio, w in [(.43, 80, 1., 1.03-.02j), (1.43, 80, 1., 1.02-.02j),
+                              (.43, 50, 1., 1.03-.02j), (.43, 80, 2., 1.03-.02j)]:
+        value = dr.DR(w, 1., 1., ratio, x, .2, 1., 0., cap, 0, 0)
+        state = hydros.Plasma(kperp=x, kpar=.2, Tpar_Tperp=ratio, nb=cap)
+        assert value == pytest.approx(np.linalg.det(hydros.matrix(state, w)), abs=1e-13)
+        if x == 1.43:
+            assert value == pytest.approx(-.19554125591-.00644896685j, abs=1e-10)
+
+
+def test_unit_polarization_survives_an_undefined_ratio(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    p = hydros.Plasma(k=.1, theta=1e-6, tau=.04, nb=64)
+    seed = 3.76175-.00019j
+    mode = hydros.solve(p, seed)
+    assert mode.success and not mode.ratios_valid
+    assert np.isnan(mode.density_over_bz)
+    assert np.linalg.norm(mode.polarization) == pytest.approx(1.)
+    track = hydros.scan(p, seed, 'k', [.1, .100001])
+    assert track.complete and track.overlap[1] > .999
+    np.testing.assert_allclose(track.frequency, mode.frequency, atol=1e-10)
+    assert not list(tmp_path.iterdir())
+
+
+def test_omitted_real_resonance_needs_more_harmonics():
+    # Even though Gamma_6 is tiny, w*Z near the first omitted pole is large.
+    p = hydros.Plasma(kperp=.1, kpar=1e-8, beta=.00027793706139905014, nb=5)
+    short = hydros.solve(p, 6e8)
+    assert not short.success and short.harmonic_error > 1e-12
+    resolved = hydros.solve(replace(p, nb=32), 6e8)
+    assert resolved.success and resolved.harmonic_error < 1e-12
+    assert abs(resolved.frequency - 6e8) > 1
+
+
+def test_named_scan_and_point_frequency_units():
+    p = hydros.Plasma(k=.1, theta=60., beta=.25, normalization=1, nb=64)
+    mode = hydros.solve(p, .05)
+    track = hydros.scan(p, .05, 'theta', [60., 61., 62.])
+    assert mode.success and track.complete
+    assert mode.frequency == pytest.approx(.0499609349-2.39503362e-6j, abs=1e-9)
+    assert mode.frequency == pytest.approx(track.frequency[0])
+    assert mode.normalization == track.normalization == track.roots[0].normalization == 1
+    assert np.all(np.isfinite(track.table()))

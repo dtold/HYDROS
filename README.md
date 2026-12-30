@@ -43,6 +43,39 @@ raw determinant. A local check probes the determinant in four directions with fi
 It rejects unresolved slopes or a large estimated frequency correction, including flat, nearly
 singular regions. This checks for a resolved simple zero, not the identity of the physical branch.
 
+## Python API
+
+From the checkout (or with its root on the Python path), imports and calls do not
+open files. Supply either `k` and `theta` in degrees or `kperp` and `kpar`.
+
+```python
+import numpy as np
+from hydros import Plasma, solve, scan, matrix, dispersion_map
+
+plasma = Plasma(k=.02, theta=60., beta=1., normalization=2)
+root = solve(plasma, 1-1e-5j)
+if root.success:
+    print(root.frequency, root.residual, root.ratios_valid)
+    raw_matrix = matrix(plasma, root.frequency)
+
+track = scan(plasma, 1-1e-5j, "k", np.geomspace(.02, 1.3, 57), method="predict-bt")
+print(track.complete, track.frequency[-3:], track.failure)
+w, magnitude = dispersion_map(plasma, np.linspace(.9, 1.1, 21),
+                              np.linspace(-.02, .02, 11), scaled=True)
+```
+
+`start` and returned complex frequencies use the plasma's normalization. The imaginary
+part is signed growth (negative for damping). `Root.polarization` is a unit complex vector
+in (dBy/B0, dBz/B0, dn/n0) order, defined up to a common phase. Check `success` and
+`ratios_valid` separately. A failed solve has a NaN frequency and explanatory `status`.
+
+Use `second=("theta", [60., 70.])` for a rectangular grid, or add `paired=True` to
+follow two equally long arrays point by point. `ScanResult` contains `points`,
+`frequency`, `by_over_bz`, `density_over_bz`, `roots`, `overlap` and `tracking`
+for the completed prefix. On failure check `failed_point` and `failure`. Only the legacy
+low-level `DR` and `DR_Solve` interfaces export a last matrix for existing clients.
+Use `matrix` for independent evaluations.
+
 ===== Input parameters =====
 
 -- wavevector_mode: Determines whether kperp and kpar are used to define the wave vector (set the parameter to 1),
