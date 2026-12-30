@@ -31,7 +31,11 @@ converted seed and filenames without running a solve or creating files. The driv
 refuses to overwrite existing files unless you specify `--overwrite`. The default
 directory is `output/`, which already contains historical logs for the example.
 Result, log, diagnostics and plot paths must be distinct and inside the output
-directory. To run the regression suite, use `python3 -m pytest -q` with pytest installed.
+directory. Run the default tests with `python3 -m pytest -q`. To check all 20 panels
+of the [original paper](https://doi.org/10.1088/1367-2630/18/7/075001) in both
+normalizations, run `python3 -m pytest -q tests/paper/benchmark.py` separately.
+The [offline benchmark notes](tests/paper/README.md) explain the likely Fig. 7a
+parameter typo and the limiting angles used in Figs. 5 and 6.
 
 The input format is one `key = value` per line with `#` comments. Use finite numbers,
 numeric pairs or lists, and quoted or bare names. The electron closure also accepts
@@ -111,7 +115,9 @@ ratios (NaN), not a failed frequency. The sixth return value is the complex
 **row-normalized determinant**. Direct `DR` calls and default maps use the
 raw determinant. A local check probes the determinant in four directions with fixed row scales.
 It rejects unresolved slopes or a large estimated frequency correction, including flat, nearly
-singular regions. This checks for a resolved simple zero, not the identity of the physical branch.
+singular regions. When only the curvature is too large, a nearby second root may be the cause.
+HYDROS retries once at one quarter of the probe radius, with the same acceptance criteria.
+This checks for a resolved simple zero, not the identity of the physical branch.
 
 ## Python API
 
