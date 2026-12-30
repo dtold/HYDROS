@@ -58,8 +58,8 @@ def _predict(history, target, method):
         if len(set(x)) == len(x):
             values = [result[:2] for point, result in history]
             guess = polyval(target[0], polyfit(x, values, len(x) - 1))
-    if 'ldr' in method:
-        guess[1] = -0.75 * abs(guess[1])
+    if 'ldr' in method and guess[1] < 0:
+        guess[1] *= .75
     return guess
 
 
@@ -71,25 +71,27 @@ def _log_change(a, b):
     return abs(np.log10(abs(a)) - np.log10(abs(b)))
 
 
+def _polarization(result):
+    v = np.array([result[2], 1., result[3]])
+    return v / np.linalg.norm(v)
+
+
 def _continuous(result, history, dev_limit, cp_limit):
     previous = history[-1][1]
-    # A resolved root can be stationary, e.g. as the harmonic cap rises.
-    # DR_Solve has checked both the determinant and polarization at this point.
-    omega = result[0]
-
-    # As in the original entropy-mode check, allow a vanishing real
-    # frequency when it was already small or was dropping rapidly.
-    if abs(omega) < 1e-3:
-        if abs(previous[0]) < 1e-3:
-            return True
-        if len(history) > 1:
-            x0, x1 = history[-2][0][0], history[-1][0][0]
-            old = abs(history[-2][1][0])
-            if old and x0 > 0 and x1 > 0 and x0 != x1:
-                if np.log(abs(previous[0]) / old) / np.log(x1 / x0) < -2:
-                    return True
-    elif _log_change(omega, previous[0]) > dev_limit:
+    w, old = complex(*result[:2]), complex(*previous[:2])
+    # Guard large changes in the complex frequency, including when both
+    # real parts vanish. Allow small absolute changes through marginality.
+    if abs(w - old) > max(1e-3, .75 * max(abs(w), abs(old))):
         return False
+    if _log_change(max(abs(w), 1e-3), max(abs(old), 1e-3)) > dev_limit:
+        return False
+    overlap = abs(np.vdot(_polarization(result), _polarization(previous)))
+    if overlap < .5:
+        return False
+    # Pure growth/decay branches can cross Bz=0. Require close agreement
+    # of the full vectors rather than testing ratios through that pole.
+    if max(abs(w.real), abs(old.real)) < 1e-3:
+        return overlap >= .99
 
     for a, b in zip(result[2:4], previous[2:4]):
         if _log_change(a, b) > dev_limit:
@@ -100,7 +102,7 @@ def _continuous(result, history, dev_limit, cp_limit):
     return True
 
 
-def _solve_step(params, guess, history, options, logfile):
+def _solve_step(params, guess, history, options, logfile, allow_rings):
     radius, dev_limit, cp_limit = options
 
     def attempt(start):
@@ -115,7 +117,9 @@ def _solve_step(params, guess, history, options, logfile):
         return None
 
     result = attempt(guess)
-    if result is not None or not history or not radius:
+    if result is None and history and not np.array_equal(guess, history[-1][1][:2]):
+        result = attempt(history[-1][1][:2])
+    if result is not None or not history or not radius or not allow_rings:
         return result
 
     # Probe eight directions, then solve only from the best on each ring.
@@ -180,7 +184,8 @@ def HYDROS(params, start, scan1, scan2, log=1, method='default',
 
     def advance(point, history, remaining):
         guess = _predict(history, point, method) if history else initial
-        result = _solve_step(parameters(point)[0], guess, history, scan_options, logfile)
+        result = _solve_step(parameters(point)[0], guess, history, scan_options, logfile,
+                             allow_rings=not remaining)
         if result is not None or not history or not remaining:
             return result
 
@@ -217,7 +222,7 @@ def HYDROS(params, start, scan1, scan2, log=1, method='default',
             result = advance(point, history, depth)
             if result is None:
                 print('\nLost root on index %d/%d, aborting scan.' % (i + 1, len(x)))
-                print("Error: Lost root at", point, file=logfile)
+                print("Error: Lost root at", point, "(unresolved or ambiguous branch)", file=logfile)
                 return (points[:i, 0], omega[:i], gamma[:i], by[:i], dn[:i],
                         points[:i, 1] if y is not None else None)
 

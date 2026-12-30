@@ -86,14 +86,15 @@ def test_d_i_grid_uses_each_rows_beta_and_each_points_parallel_wavenumber(tmp_pa
 
 
 def test_partial_paired_scan_returns_the_saved_prefix_in_d_i_units(tmp_path):
+    # Keep two nearby points, then reject a much larger step with recovery disabled.
     partial, data = run_scan(
-        tmp_path, "partial", plasma(0.36), ("kperp", [0.15, 0.36]),
-        ("kpar", [0.075, 0.18]), normalization=1, seed=(0.0765, -0.000045),
-        dev_limit=1e-4,
+        tmp_path, "partial", plasma(0.36), ("kperp", [0.15, 0.155, 0.36]),
+        ("kpar", [0.075, 0.081, 0.18]), normalization=1, seed=(0.0765, -0.000045),
+        dev_limit=0.05,
     )
     assert partial is not None
     x, omega, gamma, by, dn, y = partial
-    assert data.shape == (1, 8)
-    np.testing.assert_allclose(data[0, :2], [0.15, 0.075])
+    assert data.shape == (2, 8)
+    np.testing.assert_allclose(data[:, :2], [[0.15, 0.075], [0.155, 0.081]])
     returned = np.column_stack((x, y, omega, gamma, by.real, by.imag, dn.real, dn.imag))
     np.testing.assert_allclose(returned, data, rtol=2e-7, atol=1e-10)

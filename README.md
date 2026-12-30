@@ -37,7 +37,9 @@ a row-normalized determinant magnitude at most 1e-10, and a smallest singular va
 at most 1e-10. It obtains the field ratios from the corresponding right singular vector
 and rejects a vanishing magnetic denominator. The sixth return value is the complex
 **row-normalized determinant**. Direct `DR` calls and dispersion maps still use the
-raw determinant. Neither residual by itself identifies the physical branch.
+raw determinant. A local check probes the determinant in four directions with fixed row scales.
+It rejects unresolved slopes or a large estimated frequency correction, including flat, nearly
+singular regions. This checks for a resolved simple zero, not the identity of the physical branch.
 
 ===== Input parameters =====
 
@@ -111,24 +113,25 @@ of the first.
    complex frequency and retry from the lowest-residual direction on each ring. The largest radius
    is this fraction of the predicted frequency magnitude. Set it to zero to disable the ring search.
 
--- dev_limit: Maximum change in the magnitudes of the real frequency and the two field ratios
-   between successive roots, in decades. There is no separate threshold on the damping rate.
+-- dev_limit: Maximum change in the magnitudes of the complex frequency and the two field ratios
+   between successive roots, in decades. The frequency magnitude has a floor of 1e-3 in internal units.
 
 -- cp_limit: Maximum phase change of dBy/dBz and dn/dBz, as a fraction of a full turn.
 
-For nearly nonpropagating modes the real-frequency comparison is unreliable. When the new
-absolute real frequency is below 1e-3 in internal units, the tracker skips that comparison.
-If the previous value was also below 1e-3, or if its recent logarithmic slope was below -2,
-it also skips the field-ratio continuity tests. The solver convergence checks still apply.
+The tracker checks changes in complex frequency and phase-independent overlap of unit polarization
+vectors even through marginality. If both real frequencies have magnitude below 1e-3 in internal
+units, ratios can diverge at a zero of dBz. In that case the tracker requires overlap of at least
+0.99 instead of checking individual ratios. A failure at a branch split may require a new starting
+guess for each propagation direction.
 
 -- method: Which method to use for predicting the position of the new root. Possible choices are
    -- "default": use old solution as starting point
    -- "predict": use parabolic extrapolation to predict new root position
-   -- if "-ldr" is appended to the method name, the predicted damping rate will be modified to a lower value, in
+   -- if "-ldr" is appended to the method name, only damped predictions are biased toward zero, in
       order to prefer less damped solutions
    -- append "-bt" last (e.g. "predict-bt" or "default-ldr-bt") to enable backtracking.
-      If the usual root search fails after a successful point, HYDROS bisects the step and retries
-      via the midpoint, to a maximum depth of three. It checks continuity at every substep. The log
+      If local continuation fails after a successful point, HYDROS bisects the step and retries
+      via the midpoint before trying ring searches, to a maximum depth of three. It checks continuity at every substep. The log
       records the retries; the result file contains only requested points, even at row boundaries.
 
 If the initial solve or any later step fails after the available retries, the driver exits with a nonzero

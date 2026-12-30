@@ -277,6 +277,29 @@ def DR_point(params, x, normalized=False):
     return abs(DR(omega,beta,tau,Tpar_Tperp,kperp,kpar,gam,eta,nb,theta,k))
 
 
+def _local_zero(omega, value, norms, matrix_at):
+    """Check that the raw determinant varies like a resolved simple zero.
+
+    Freeze the row scales. Four samples must look like an affine image of
+    a small square, with its zero near the candidate (not a flat trough).
+    This is a numerical resolution check, not a proof of uniqueness.
+    """
+    step = 1e-6 * max(1., abs(omega))
+    directions = np.array([1., 1j, -1., -1j])
+    try:
+        with np.errstate(all='ignore'):
+            ring = np.array([det(matrix_at(omega + step*z) / norms[:, None])
+                             for z in directions])
+    except (FloatingPointError, OverflowError, ZeroDivisionError):
+        return False
+    if not np.all(np.isfinite(ring)):
+        return False
+    slope = np.mean(ring / directions)  # step * D'(omega)
+    if not abs(slope) or abs(value) > 1e-3 * abs(slope):
+        return False
+    return np.max(abs(ring - value - slope * directions)) <= .1 * abs(slope)
+
+
 def DR_Solve(params, start):
     """Solve for a complex frequency; the last return value is the scaled residual."""
     init_params(params)
@@ -284,15 +307,34 @@ def DR_Solve(params, start):
     if initial.shape != (2,) or not np.all(np.isfinite(initial)):
         raise ValueError("start must be a finite [frequency, growth rate] pair")
     scale = max(abs(complex(*initial)), 1.)
-    solution = root(lambda x: DR_RF(x * scale), initial / scale,
-                    method='hybr', tol=1e-11)
-    omega = complex(*solution.x) * scale
-    residual, matrix = _normalized(omega)
+    for attempt in range(2):
+        solution = root(lambda x: DR_RF(x * scale), initial / scale,
+                        method='hybr', tol=1e-11)
+        omega = complex(*solution.x) * scale
+        residual, matrix = _normalized(omega)
+        if solution.success and abs(residual) <= 1e-10:
+            break
+        if attempt or not np.isfinite(residual) or abs(residual) > 1e-6:
+            break
+        print("Retrying from nearby candidate", omega, file=outfile)
+        initial = solution.x * scale
     failure = None, None, None, None, 0, residual
     print("Solver:", solution.message, "evaluations:", solution.nfev, file=outfile)
     print("Candidate:", omega, "row-normalized residual:", residual, file=outfile)
     if not solution.success or not np.isfinite(residual) or abs(residual) > 1e-10:
         print("Rejected: solver or normalized residual check failed", file=outfile)
+        return failure
+
+    def matrix_at(w):
+        return _dispersion_matrix(w, beta, tau, Tpar_Tperp, kperp, kpar,
+                                  gam, eta, nb, theta, k)
+
+    global mat
+    candidate = mat
+    resolved = _local_zero(omega, residual, np.linalg.norm(candidate, axis=1), matrix_at)
+    mat = candidate
+    if not resolved:
+        print("Rejected: no resolved local zero", file=outfile)
         return failure
 
     # Last row of V^H, conjugated, is the unit right singular vector for

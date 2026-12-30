@@ -105,3 +105,26 @@ def test_converged_harmonic_scan_can_have_a_stationary_root(tmp_path):
     data = scan(tmp_path, scanvar='nb', scan_range=(64, 128), k=.05)
     np.testing.assert_allclose(data[:, 0], [64, 96, 128])
     np.testing.assert_allclose(data[0, 2:4], data[-1, 2:4], atol=1e-10)
+
+
+def test_lower_damping_bias_preserves_growth_at_a_repeated_point(tmp_path):
+    data = scan(tmp_path, beta=4., Tpar_Tperp=4., start=[0., .35],
+                scan_range=(.1, .1), nval=2, method='predict-ldr-bt')
+    np.testing.assert_allclose(data[:, 3], .354597895, rtol=2e-7)
+
+
+def test_midpoint_precedes_distant_ring_root(tmp_path):
+    settings = dict(beta=.2, theta=85., start=[4.68269, -1.02278],
+                    scan_range=(3., 3.6), method='predict-bt')
+    coarse = scan(tmp_path, nval=2, **settings)
+    fine = scan(tmp_path, nval=9, **settings)
+    np.testing.assert_allclose(coarse[-1], fine[-1], rtol=2e-7, atol=1e-10)
+    np.testing.assert_allclose(coarse[-1, 2:4], [4.12139748, -.89190306], atol=2e-7)
+
+
+def test_split_does_not_silently_change_to_a_different_damped_mode(tmp_path):
+    partial = scan(tmp_path, scanvar='beta', scan_range=(4., 2.), nval=31,
+                   k=.1, Tpar_Tperp=4., theta=60., start=[0., .35],
+                   expect_success=False)
+    assert partial[-1, 0] == pytest.approx(8/3)
+    assert partial[-1, 3] > 0

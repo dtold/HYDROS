@@ -60,3 +60,13 @@ def test_alfven_branch(k, theta, guess, reference):
     # At beta_i = 1 this is the solver's internal frequency normalization.
     omega, _ = solve_and_check_polarization(k, theta, 1.0, guess)
     assert omega == pytest.approx(reference, abs=2e-9)
+
+
+@pytest.mark.parametrize("seed", [10-6j, 10-8j])
+def test_flat_determinant_is_not_a_zero(seed):
+    # At both seeds the scaled determinant can be below 1e-20, but the
+    # 90-digit fixed-band determinant has zero winding on a radius-.02 circle.
+    p = [1, .1, .1, 1., 1., 1., 1., 0., 64, 0, 0]
+    dispersion.init(p, io.StringIO())
+    wr, wi, _, _, status, _ = dispersion.DR_Solve(p, [seed.real, seed.imag])
+    assert not status or abs(complex(wr, wi) - seed) > .02
