@@ -31,7 +31,11 @@ converted seed and filenames without running a solve or creating files. The driv
 refuses to overwrite existing files unless you specify `--overwrite`. The default
 directory is `output/`, which already contains historical logs for the example.
 Result, log, diagnostics and plot paths must be distinct and inside the output
-directory. Run the default tests with `python3 -m pytest -q`. To check all 20 panels
+directory. With `--overwrite`, HYDROS opens and checks all destinations before
+truncating any of them. A numerical setup failure stops a scan and preserves
+the completed points; it does not restore files from a previous run.
+
+Run the default tests with `python3 -m pytest -q`. To check all 20 panels
 of the [original paper](https://doi.org/10.1088/1367-2630/18/7/075001) in both
 normalizations, run `python3 -m pytest -q tests/paper/benchmark.py` separately.
 The [offline benchmark notes](tests/paper/README.md) explain the likely Fig. 7a
@@ -228,6 +232,9 @@ The map contains Re ω, Im ω and determinant magnitude for a rectangular grid.
 The default is the raw determinant; `--scaled` uses row normalization.
 The default 101 × 101 window spans [0, 3] and [−3, 0] in internal units,
 converted to the selected units. Explicit bounds always use the selected units.
+The CLI checks that the generated coordinates are finite and strictly increasing,
+including during `--check`. If map setup fails, all cells are masked and the log
+records the reason.
 An unresolved harmonic band, an internal growth rate below −20 or a nonfinite
 evaluation gives a masked sample. Strongly damped resonances can make matrix
 rows nearly proportional. Maps separate the amplified harmonic contributions

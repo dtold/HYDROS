@@ -150,6 +150,8 @@ def _bessel_band(b, cap):
     # The band is fixed while searching in frequency. Never stop on a small
     # pair before a possible resonance. Drop only trailing exact zeros in ive.
     cap = int(cap)
+    if not np.isfinite(b) or b <= 0:
+        raise FloatingPointError("Invalid scaled Bessel argument")
     gs = ive(np.arange(cap + 2), b)
     if not np.all(np.isfinite(gs)) or gs[0] <= 0:
         raise FloatingPointError("Invalid scaled Bessel coefficients")
@@ -433,7 +435,11 @@ def _solve(system, seed, log=None):
 def solve(plasma, start):
     """Solve near a complex seed in the plasma's selected frequency units."""
     params, factor = plasma.internal()
-    result = _solve(_System(params), complex(start)/factor)
+    try:
+        result = _solve(_System(params), complex(start)/factor)
+    except ArithmeticError as exc:
+        result = Root(complex(np.nan, np.nan), str(exc) or "numerical failure",
+                      complex(np.nan, np.nan), 0, np.inf)
     return replace(result, frequency=result.frequency*factor, normalization=plasma.normalization)
 
 
@@ -443,25 +449,32 @@ def matrix(plasma, frequency):
     return _System(params).matrix(complex(frequency)/factor)
 
 
-def dispersion_map(plasma, real, imag, *, scaled=False):
+def dispersion_map(plasma, real, imag, *, scaled=False, log=None):
     """Return a complex frequency grid and determinant magnitudes, shape (ny, nx)."""
     params, factor = plasma.internal()
-    system = _System(params)
     x, y = _real_array(real), _real_array(imag)
     if any(v.ndim != 1 or not v.size or not np.all(np.isfinite(v)) for v in (x, y)):
         raise ValueError("Map axes must be nonempty finite vectors")
     grid = x[None, :] + 1j*y[:, None]
-    values = np.empty(grid.shape)
+    values = np.full(grid.shape, np.nan)
+    try:
+        system = _System(params)
+    except ArithmeticError as exc:
+        if log is not None:
+            print("Map setup failed:", exc, file=log)
+        return grid, values
     # A raw determinant can overflow even with finite scaled rows.
     # Mask individual unresolvable samples instead of losing the entire map.
     with np.errstate(all='ignore'):
         for index, frequency in np.ndenumerate(grid):
             w = frequency/factor
-            if w.imag < -20 or _harmonic_error(system.gs, system.b, w, system.p) > 1e-12:
-                values[index] = np.nan
-            else:
+            try:
+                if w.imag < -20 or _harmonic_error(system.gs, system.b, w, system.p) > 1e-12:
+                    continue
                 value = system.map_determinant(w, scaled)
                 values[index] = abs(value) if np.isfinite(value) else np.nan
+            except ArithmeticError:
+                continue
     return grid, values
 
 

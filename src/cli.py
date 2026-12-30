@@ -4,10 +4,12 @@ import ast
 from contextlib import ExitStack
 from dataclasses import asdict
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
 import sys
+import unicodedata
 
 import numpy as np
 import scipy
@@ -119,10 +121,12 @@ def _outputs(args, p, is_map):
         if paths['plot'].suffix.lower() not in ('.png', '.svg', '.pdf'):
             raise ValueError("choose a .png, .svg or .pdf plot filename")
     # Resolve before creation as well as checking existing hard links.
-    # Default macOS filesystems do not distinguish case in file names.
+    # Default macOS filesystems ignore case and Unicode composition.
     def key(path):
         resolved = path.resolve()
-        return Path(str(resolved).casefold()) if sys.platform == 'darwin' else resolved
+        if sys.platform == 'darwin':
+            return Path(unicodedata.normalize('NFD', str(resolved).casefold()))
+        return resolved
 
     seen = [args.input]
     for path in paths.values():
@@ -138,6 +142,36 @@ def _outputs(args, p, is_map):
             raise ValueError(f"not a regular output file: {path}")
         seen.append(path)
     return paths
+
+
+def _open_outputs(stack, paths, args):
+    # Never truncate an earlier result while a later destination might
+    # still fail to open or alias it on the actual filesystem.
+    mode = 'a' if args.overwrite else 'x'
+    seen = [args.input.stat()]
+    files = {}
+    for label, path in paths.items():
+        stream = stack.enter_context(path.open(mode + ('b' if label == 'plot' else '')))
+        info = os.fstat(stream.fileno())
+        if any(os.path.samestat(info, old) for old in seen):
+            raise ValueError(f"input and output paths must be distinct: {path}")
+        seen.append(info)
+        files[label] = stream
+    if args.overwrite:
+        for stream in files.values():
+            stream.seek(0)
+            stream.truncate()
+    return files
+
+
+def _map_axis(bounds, count):
+    if count < 2 or not np.all(np.isfinite(bounds)) or bounds[0] >= bounds[1]:
+        raise ValueError("map needs increasing finite bounds and at least two points per axis")
+    with np.errstate(over='ignore', invalid='ignore'):
+        values = np.linspace(*bounds, count)
+    if not np.all(np.isfinite(values)) or not np.all(values[1:] > values[:-1]):
+        raise ValueError("map needs distinct finite samples; widen bounds or reduce --shape")
+    return values
 
 
 def _pair(value):
@@ -179,8 +213,7 @@ def _run(args):
     if is_map:
         nx, ny = args.shape or (101, 101)
         xr, yr = args.real or (0., 3.*factor), args.imag or (-3.*factor, 0.)
-        if min(nx, ny) < 2 or not all(np.all(np.isfinite(v)) and v[0] < v[1] for v in (xr, yr)):
-            raise ValueError("map needs increasing finite bounds and at least two points per axis")
+        real, imag = _map_axis(xr, nx), _map_axis(yr, ny)
         print(f"Map: {nx} x {ny}, real={xr}, imaginary={yr}, scaled={args.scaled}")
         meta.update(shape=[nx, ny], real=xr, imag=yr, scaled=args.scaled)
     else:
@@ -216,15 +249,11 @@ def _run(args):
     for path in paths.values():
         path.parent.mkdir(parents=True, exist_ok=True)
     with ExitStack() as stack:
-        mode = 'w' if args.overwrite else 'x'
-        files = {}
-        for label, path in paths.items():
-            files[label] = stack.enter_context(path.open(mode + ('b' if label == 'plot' else '')))
+        files = _open_outputs(stack, paths, args)
         log = files['log']
         print("Solver candidates in internal k_parallel v_ti_parallel units", file=log)
         if is_map:
-            w, data = dr.dispersion_map(plasma, np.linspace(*xr, nx), np.linspace(*yr, ny),
-                                        scaled=args.scaled)
+            w, data = dr.dispersion_map(plasma, real, imag, scaled=args.scaled, log=log)
             scans.write_2d_scan(files['results'], w.real, w.imag, data, norm, args.scaled)
             masked = int(np.count_nonzero(~np.isfinite(data)))
             print(f"Map: {masked} unresolved cells of {data.size}", file=log)

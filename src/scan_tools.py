@@ -330,10 +330,17 @@ def track(plasma, start, grid, method, options, log):
         if i and i % width == 0:
             # Seed vertically from the previous row's first point.
             history = [previous_row_start]
-        step, kind, factor = advance(point, history, depth)
-        result = step.root
-        if not result.success:
-            failure, failed_point = result.status, tuple(point)
+        try:
+            step, kind, factor = advance(point, history, depth)
+            result = step.root
+            if not result.success:
+                failure = result.status
+        except ArithmeticError as exc:
+            # Numerical setup (notably a nonfinite Bessel band) can fail
+            # before there is a candidate root. Keep the accepted prefix.
+            failure = str(exc) or "numerical failure"
+        if failure:
+            failed_point = tuple(point)
             if log is not None:
                 print("Error: Lost root at", point, failure, file=log)
             break
