@@ -34,8 +34,10 @@ starting guess. It divides each row of the dispersion matrix by its Euclidean no
 For finite, nonzero rows this preserves the roots and the field ratios while making
 the determinant independent of row magnitudes. `DR_Solve` requires SciPy convergence,
 a row-normalized determinant magnitude at most 1e-10, and a smallest singular value
-at most 1e-10. It obtains the field ratios from the corresponding right singular vector
-and rejects a vanishing magnetic denominator. The sixth return value is the complex
+at most 1e-10. It obtains the polarization from the corresponding right singular vector.
+For density-dominated modes it also solves the transverse equations at unit density and
+checks the result against all rows. A vanishing magnetic denominator gives undefined
+ratios (NaN), not a failed frequency. The sixth return value is the complex
 **row-normalized determinant**. Direct `DR` calls and dispersion maps still use the
 raw determinant. A local check probes the determinant in four directions with fixed row scales.
 It rejects unresolved slopes or a large estimated frequency correction, including flat, nearly
@@ -67,9 +69,11 @@ singular regions. This checks for a resolved simple zero, not the identity of th
    used in hybrid-kinetic turbulence codes. In both modes eta is magnetic diffusivity divided by
    rho_i||^2 Omega_ci. Divide a value in d_i^2 Omega_ci units by parallel beta before supplying it.
 
--- nb: Maximum number of terms to use in the Bessel sums. The code will automatically truncate the sums when a
-   preset accuracy (1e-12 by default) is achieved. When introducing a too low limit, the code will report
-   convergence problems in its output.log file. 
+-- nb: Positive cyclotron harmonic cap. The solver sums both signs and the zero harmonic,
+   retaining a fixed band through the cap except for trailing Bessel weights that underflow to zero.
+   It checks the missing Bessel mass, second moment and edge weights, allowing for damped resonances
+   outside the band. Increase nb if a solve reports insufficient resolution. The 1e-12 tail test
+   is an indicator, not a bound on frequency error; check sensitive results by increasing nb.
 
 -- start: Initial guess for complex frequency. Should be set close to a known value of the mode that is to be
    tracked. 

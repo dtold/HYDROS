@@ -4,7 +4,7 @@
 from __future__ import division,absolute_import,print_function,unicode_literals #for Python 2.7
 
 #from pylab import *
-from scipy.special import wofz,jn,ive
+from scipy.special import wofz,ive
 from scipy.optimize import root
 
 from numpy import tile,linspace,repeat,empty,sqrt,pi
@@ -85,145 +85,123 @@ def init_params(params,silent=False):
         if not silent: print('Running with k_par=%7.4g and k_perp=%7.4g.' %(kpar,kperp),file=outfile)
 
 
-#Generate Bessel function array -- this is only done once, unless kperp or Tpar_Tperp change
-def make_J_array(kperp,v,nb,Tpar_Tperp):
-    global jn_arr, jnp1_arr, jnp2_arr
-    jn_arr = np.empty((2*nb+3),dtype=np.float64)
-    kv_t=kperp*v/sqrt(Tpar_Tperp)
-    
-    js=np.arange(0,2*nb+3)
-    j_shift=js-nb
-    for j in js:
-        jn_arr[j] = jn(j_shift[j],kv_t)
+def _response(z):
+    """Landau Z and X=1+zZ without subtracting nearly equal terms at large z."""
+    y = 1j * np.sqrt(np.pi) * wofz(z)
+    x = 1 + z*y
+    far = np.abs(z) >= 12.
+    if far.any():
+        u = .5 / z[far]**2
+        # X ~ -u(1 + 3u + 15u^2 + ...); next term < 3e-17 relative at 12.
+        poly = 1.
+        for j in range(23, 1, -2):
+            poly = 1 + j*u*poly
+        x[far] = -u*poly
+        # Reflect the upper half-plane expansion, retaining the Landau term.
+        lower = far & (z.imag < 0.)
+        q = z[lower]
+        x[lower] += 2j*np.sqrt(np.pi)*q*np.exp(-q*q)
+        real = far & (z.imag == 0.)
+        x[real] += 1j*z[real]*y[real].imag
+    return y, x
 
-#Generate Bessel function array -- this is only done once, unless kperp or Tpar_Tperp change
-def make_Ive_array(kperp,nb,Tpar_Tperp):
-    global ive_arr
-    ive_arr = np.empty((2*nb+2),dtype=np.float64)
-    b=0.5*kperp**2/Tpar_Tperp
-    
-    js=np.arange(0,2*nb+2)
-    j_shift=js-nb-1
-    for j in js:
-        ive_arr[j] = ive(j_shift[j],b)
 
-#Generate plasma dispersion function array -- this has to be done any time omega or kpar
-#changes, i.e. also when the root finder moves
-def make_Z_array(omega,kpar,nb):
-    global zn_arr, znp1_arr, znm1_arr
+def _bessel_band(b, cap):
+    # The band is fixed while searching in frequency. Never stop on a small
+    # pair before a possible resonance. Drop only trailing exact zeros in ive.
+    gs = ive(np.arange(cap + 2), b)
+    if not np.all(np.isfinite(gs)) or gs[0] <= 0:
+        raise FloatingPointError("Invalid scaled Bessel coefficients")
+    last = min(cap, np.flatnonzero(gs)[-1] + 1)
+    return gs[:last+2]
 
-    arg_Z=omega-np.arange(-nb-1,nb+2)/kpar
-    zn_arr=Z(arg_Z)*sqrtpi1j
 
-#This routine manages the generation of the Bessel and Z function arrays for analytical vperp integrals
-def calc_bessel_Z_analytical(j, omega, kpar, kperp, Tpar_Tperp, nb):
-    global first, first_info
-    if first:
-        make_Z_array(omega,kpar,nb)
-        make_Ive_array(kperp,nb,Tpar_Tperp)
-        first=False
-        first_info=[kpar,kperp,Tpar_Tperp,omega]
-    if first_info[0]!=kpar or first_info[3]!=omega:
-        make_Z_array(omega,kpar,nb)
-        first=False
-        first_info=[kpar,kperp,Tpar_Tperp,omega]
-    if first_info[1]!=kperp or first_info[2]!=Tpar_Tperp:
-        make_Ive_array(kperp,nb,Tpar_Tperp)
-        first=False
-        first_info=[kpar,kperp,Tpar_Tperp,omega]
-    j_shift=j+nb+1
-    return zn_arr[j_shift+1],zn_arr[j_shift-1],zn_arr[j_shift],ive_arr[j_shift],ive_arr[j_shift-1]
+def _harmonic_error(gs, b, w, p):
+    """Tail indicator, not a rigorous bound on the error in a frequency.
 
-#Compute the term with number "j" for all Bessel sums
-def calc_sums_analytical(j, omega, kpar, kperp, znp1,znm1,zn,iveval,ivevalm1):
-    b=0.5*kperp**2/Tpar_Tperp
-#Define some abbreviations to reduce number of necessary operations
-    inv_b=1./b
-    inv_kpar=1./kpar
-    gn=iveval 
-    gnm1=ivevalm1
-    gnpr=gnm1-(j*inv_b+1)*gn
-    bgnpr1=b*gnm1
-    bgnpr2=-gn*(j+b)
-    bgnpr3=-gn*b
-    gn_aux=gn+bgnpr1+bgnpr2
+    For Gamma_n = exp(-b) I_n(b), the full mass and second moment divided
+    by b are both one. Also test the first omitted weights, allowing for
+    exponential enhancement at an omitted damped resonance.
+    """
+    cap = len(gs) - 2
+    n = np.arange(1., cap + 1)
+    mass = gs[0] + 2*np.sum(gs[1:-1])
+    moment = 2*np.sum(n*n*gs[1:-1])/b
+    edge = gs[cap] + (cap + 1)**2 * gs[cap+1]/b
+    if w.imag < 0 and edge:
+        distance = max(0., (cap + 1)/p - abs(w.real))
+        if distance < -w.imag:
+            edge *= np.exp(w.imag**2 - distance**2)
+    return max(abs(1-mass), abs(1-moment), edge)
 
-    omj_zn=(omega-float(j)*inv_kpar)*zn
-    omjp1_znp1=(omega-(1.+j)*inv_kpar)*znp1
-    omjm1_znm1=(omega-(-1.+j)*inv_kpar)*znm1
 
-    summand=np.zeros(13,np.complex128)
-    summand[0]=znm1*(bgnpr1+bgnpr3)                       #the m-1 half of I_1
-    summand[1]=2*j*znp1*gn-znp1*(bgnpr1+bgnpr3)           #the m+1 half of I_1
-    summand[2]=(1+omjm1_znm1)*(bgnpr1+bgnpr3)
-    summand[3]=2*j*(1+omjp1_znp1)*gn-(1+omjp1_znp1)*(bgnpr1+bgnpr3)
-    summand[4]=(1+omj_zn)*gn
-    summand[5]=znm1*gn_aux
-    summand[6]=znp1*gn_aux
-    summand[7]=(1+omjm1_znm1)*gn_aux
-    summand[8]=(1+omjp1_znp1)*gn_aux
-    summand[9]=(j-1)*znm1*gnpr
-    summand[10]=j*(j-1)*znm1*gn
-    summand[11]=(j-1)*(1+omjm1_znm1)*gnpr
-    summand[12]=j*(j-1)*(1+omjm1_znm1)*gn
+def _matrix(w, beta, tau, A, x, p, gam, eta, gs):
+    """Analytical ion response at positive x=kperp*rho and p=kpar*rho.
 
-    return summand
+    Reindex shifted terms by their *resonant* harmonic n before adding
+    them. In particular P contains n^2 Gamma_n / b, not the difference
+    of O(1) sums divided by p. The n=0 contribution then vanishes exactly.
+    """
+    a = (A-1.)/A
+    h = gam/(2*tau)
+    b = x*x/(2*A)
+    k2 = x*x+p*p
+    g = gs[1:-1]
+    n = np.arange(1., len(g)+1)
+    d = .5*(gs[2:]+gs[:-2])-g  # Gamma'_n
+    d0 = gs[1]-gs[0]
+    t = n/p
+    Y, X = _response(np.r_[w, w-t, w+t])
+    yp, ym = np.split(Y[1:], 2)
+    xp, xm = np.split(X[1:], 2)
+    ye, yo = yp+ym, yp-ym
+    xe, xo = xp+xm, xp-xm
 
-def get_sums_analytical(kperp, kpar, omega, Tpar_Tperp, nb):
-    global warned_Bessel
-    #minimum accuracy 
-    acc=1e-12
+    # Even/odd pairs from Y=(X-1)/z. Avoid losing a small pair sum or
+    # difference to cancellation far from either cyclotron pole.
+    far = abs(w) < .5*t
+    r = w/t[far]
+    ye[far] = (r*(2-xe[far])-xo[far]) / (t[far]*(1-r*r))
+    high = abs(w) > 2*t
+    if high.any():
+        r = t[high]/w
+        yo[high] = (xo[high]+r*(xe[high]-2))/(w*(1-r*r))
 
-    #zeroth term
-    j=0
-    znp1,znm1,zn,iveval,ivevalm1=calc_bessel_Z_analytical(j, omega, kpar, kperp, Tpar_Tperp, nb)
-    totalsum=calc_sums_analytical(j, omega, kpar, kperp, znp1, znm1, zn,iveval,ivevalm1)
-    for j in range(1,nb+1):
-        #positive j
-        znp1,znm1,zn,iveval,ivevalm1=calc_bessel_Z_analytical(j, omega, kpar, kperp, Tpar_Tperp, nb)
-        psummand=calc_sums_analytical(j, omega, kpar, kperp, znp1, znm1, zn,iveval,ivevalm1)
-        totalsum+=psummand
+    # C_n = w Y_n - a X_n; B_n = 1 + C_n = (n/p) Y_n + X_n/A.
+    ce, co = w*ye-a*xe, w*yo-a*xo
+    c0 = w*Y[0]-a*X[0]
+    be = t*yo+xe/A
+    F = np.sum((n*n*g/b)*ce)
+    L = np.sum(n*g*co)
+    T = d0*c0+np.sum(d*ce)
+    V = d0*X[0]/A+np.sum(d*be)
+    J = gs[0]*X[0]+A*np.sum(g*be)
+    K = w-np.sum(t*d*co)
+    if abs(w*p) < .5:
+        # Subtract the leading 2w from each t*co, summing its coefficient
+        # by telescoping. Keep the finite-band endpoint Gamma_N-Gamma_(N+1).
+        r = w/t
+        delta = w*(2*r*r-xe-r*xo)/(1-r*r) - a*t*xo
+        lead = 1+d0
+        if b < 1.e-3:
+            lead = b*(1.5+b*(-1.25+b*(35/48+b*(-21/64+b*(77/640)))))
+        K = w*(lead+gs[-2]-gs[-1])-np.sum(d*delta)
 
-        #negative j
-        znp1,znm1,zn,iveval,ivevalm1=calc_bessel_Z_analytical(-j, omega, kpar, kperp, Tpar_Tperp, nb)
-        nsummand=calc_sums_analytical(-j, omega, kpar, kperp, znp1, znm1, zn,iveval,ivevalm1)
-        totalsum+=nsummand
+    M = K+1j*eta*(k2-x*x*V)/p
+    N = 1j*(k2/beta-F+2*b*T)/x
+    O = 1j*h*x*V
+    P = (1j*(p*p/beta-F)+2*eta*A*L)/p
+    Q = (-p*K-1j*eta*k2)/x
+    R = -2*A*h*L/x
+    S = -2j*A*L/(p*x)+2*eta*x*J/p
+    U = -1-2*h*J
+    return np.array([[M, N, O], [P, Q, R], [S, T, U]])
 
-        if not np.all(np.isfinite(totalsum)):
-            raise FloatingPointError("Non-finite Bessel sum at omega=%s" % omega)
-        #if necessary accuracy has been reached, truncate at present i
-        if all(abs(psummand+nsummand)/abs(totalsum)<acc) and j>2:
-#            print ('Used %d terms in Bessel sums.' %j,file=outfile)
-            break
-        else:
-            if j==nb-1 and warned_Bessel!=kperp:
-                print ('Warning: Could not reach desired convergence accuracy in Bessel sums! Max. deviation: %g' %(max(abs(psummand+nsummand)/abs(totalsum))),file=outfile)
-                warned_Bessel=kperp
-    return list(totalsum)
 
-#new version computation using analytically evaluated vperp integrals
 def _dispersion_matrix(omega,beta,tau,Tpar_Tperp,kperp,kpar,gam,eta,nb,theta,k):
-    k2=kperp**2+kpar**2
-    b=0.5*kperp**2/Tpar_Tperp
-    inv_kpar=1./kpar
-    inv_kperp=1./kperp
-    inv_b=1./b
-    summand=get_sums_analytical(kperp,kpar,omega,Tpar_Tperp,nb)
-    M = 1j*eta*k2*inv_kpar + omega - 0.5*inv_kpar*(1j*eta*kperp**2*inv_kpar+omega)*(summand[6]-summand[5]) + 0.5*(Tpar_Tperp-1.)/Tpar_Tperp*inv_kpar*(summand[8]-summand[7]) + 1j*eta*inv_kpar*(summand[2]-summand[3])
-    N = 1j/beta*k2*inv_kperp + 1j*omega*inv_kperp*(summand[9]+inv_b*summand[10]-0.5*(summand[6]+3*summand[5])) - 1j*inv_kperp*(Tpar_Tperp-1.)/Tpar_Tperp*(summand[11]+inv_b*summand[12]-0.5*(summand[8]+3*summand[7]))
-    O = 0.5j*gam/tau*(-inv_kperp*(summand[2]-summand[3]) + 0.5*kperp*inv_kpar*(summand[6]-summand[5]))
-    
-    P = 1j*kpar/beta - 1j*inv_kpar*(1j*eta*kperp**2*inv_kpar+omega)*(summand[9]+inv_b*summand[10]+0.5*(summand[6]-summand[5])) + 1j*inv_kpar*(Tpar_Tperp-1.)/Tpar_Tperp*(summand[11]+inv_b*summand[12]+0.5*(summand[8]-summand[7])) + eta*inv_kpar*(summand[2]+summand[3])
-    Q = -(1j*eta*k2+omega*kpar)*inv_kperp + 0.5*omega*inv_kperp*(summand[6]-summand[5]) - 0.5*(Tpar_Tperp-1.)/Tpar_Tperp*inv_kperp*(summand[8]-summand[7])
-    R = -0.5*gam/tau*(inv_kperp*(summand[2]+summand[3]) + kperp*inv_kpar*(summand[9] + inv_b*summand[10] + 0.5*(summand[6]-summand[5])))
-
-    S = -(1j*eta*kperp**2*inv_kpar+omega)*1j*inv_kperp*inv_kpar*Tpar_Tperp*(summand[0]+summand[1]) + 1j*inv_kpar*inv_kperp*(Tpar_Tperp-1)*(summand[2]+summand[3]) + 2*eta*kperp*inv_kpar*summand[4]
-    T = -Tpar_Tperp*omega*inv_kperp**2*(summand[0]-summand[1]) + inv_kperp**2*(Tpar_Tperp-1)*(summand[2]-summand[3])
-    U = -1 - 0.5*gam/tau*(2*summand[4]+Tpar_Tperp*inv_kpar*(summand[0]+summand[1]))
-
-    # Keep the unscaled matrix available to existing single-point callers.
     global mat
-    mat = np.array([[M, N, O], [P, Q, R], [S, T, U]])
+    gs = _bessel_band(kperp**2/(2*Tpar_Tperp), nb)
+    mat = _matrix(omega, beta, tau, Tpar_Tperp, kperp, kpar, gam, eta, gs)
     return mat
 
 
@@ -325,6 +303,14 @@ def DR_Solve(params, start):
         print("Rejected: solver or normalized residual check failed", file=outfile)
         return failure
 
+    b = kperp*kperp/(2*Tpar_Tperp)
+    gs = _bessel_band(b, nb)
+    tail = _harmonic_error(gs, b, omega, kpar)
+    print("Maximum harmonic:",len(gs)-2,"tail indicator:",tail,file=outfile)
+    if not np.isfinite(tail) or tail > 1e-12:
+        print("Rejected: insufficient harmonic cap; increase nb",file=outfile)
+        return failure
+
     def matrix_at(w):
         return _dispersion_matrix(w, beta, tau, Tpar_Tperp, kperp, kpar,
                                   gam, eta, nb, theta, k)
@@ -350,10 +336,19 @@ def DR_Solve(params, start):
     if singular_values[-1] > 1e-10:
         print("Rejected: polarization residual too large", file=outfile)
         return failure
-    by, bz, density = vh[-1].conj()
+    vector = vh[-1].conj()
+    if abs(vector[2]) > .99:
+        # In a nearly parallel acoustic mode a tiny density-equation
+        # residual can swamp Bz. Solve the transverse equations at unit
+        # density, then verify the resulting vector against all three rows.
+        transverse = np.cross(matrix[0], matrix[1])
+        norm = np.linalg.norm(transverse)
+        if norm and np.linalg.norm(matrix @ (transverse/norm)) <= 1e-10:
+            vector = transverse/norm
+    by, bz, density = vector
     if abs(bz) <= 1e-14:
-        print("Cannot normalize the field ratios: dBz is too small", file=outfile)
-        return failure
+        print("Frequency resolved but dBz ratios are unreliable", file=outfile)
+        return omega.real, omega.imag, np.nan, np.nan, 1, residual
     return omega.real, omega.imag, by / bz, density / bz, 1, residual
 
 
@@ -371,7 +366,7 @@ def PlotDR2d(params,np=(100,100),cntr=[0,-1],raxis=3.,iaxis=3.,outfilename='outp
     omega_out = (arr1 + 1j * arr2).reshape(np[1], np[0])
     omega = (arr1 + 1j * arr2)
 
-    
+
     DR2d=empty((np[0]*np[1]),dtype=float)
     for i in range((np[0]*np[1])):
         if (i % np[0])==0:
@@ -382,5 +377,3 @@ def PlotDR2d(params,np=(100,100),cntr=[0,-1],raxis=3.,iaxis=3.,outfilename='outp
     DRout = DR2d.reshape(np[1], np[0])
 
     return omega_out,DRout
-
-
