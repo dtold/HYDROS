@@ -9,6 +9,36 @@ import hydros
 from src import dispersion as dr
 
 
+@pytest.mark.parametrize("normalization", [1, 2])
+@pytest.mark.parametrize("seed, omega_ci, by_over_bx", [
+    (1.581252, .015812526055134142, -1j),
+    (1.581247, .015812465994560630, 1j),
+])
+def test_close_circular_modes(normalization, seed, omega_ci, by_over_bx):
+    # Fig. 2 at k d_i = .01. The 80-digit shifted sums resolve two
+    # opposite polarizations only 6e-8 Omega_ci apart. Beta_parallel = 1.
+    p = hydros.Plasma(k=.01, theta=.0001, Tpar_Tperp=.25, normalization=normalization)
+    angle = np.deg2rad(p.theta)
+    kpar_rho = p.k * np.cos(angle)
+    root = hydros.solve(p, seed * kpar_rho if normalization == 1 else seed)
+    assert root.success, root.status
+    frequency = root.frequency if normalization == 1 else root.frequency * kpar_rho
+    assert abs(frequency - omega_ci) < 1e-11
+    # k dot dB = 0, so dBy/dBx = -tan(theta) dBy/dBz.
+    assert abs(-np.tan(angle) * root.by_over_bz - by_over_bx) < 1e-4
+
+
+@pytest.mark.parametrize("normalization", [1, 2])
+@pytest.mark.parametrize("seed", [10-6j, 10-8j])
+def test_false_roots_in_both_units(normalization, seed):
+    # The independent contour check excludes zeros within .02 thermal
+    # units of each seed. Convergence to a more distant root is possible.
+    p = hydros.Plasma(kperp=.1, kpar=.1, nb=64, normalization=normalization)
+    factor = p.kpar if normalization == 1 else 1.
+    root = hydros.solve(p, seed * factor)
+    assert not root.success or abs(root.frequency / factor - seed) > .02
+
+
 def test_repeated_direct_calls_ignore_previous_parameters():
     p = [1, .43, .2, 1., 1., 1., 1., 0., 80, 0, 0]
     dr.init(p, io.StringIO())

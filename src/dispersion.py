@@ -267,18 +267,24 @@ def _local_zero(omega, value, norms, matrix_at):
     # thermal resonance widths away from the candidate.
     step = min(.01, 1e-6 * max(1., abs(omega)))
     directions = np.array([1., 1j, -1., -1j])
-    try:
-        with np.errstate(all='ignore'):
-            ring = np.array([det(matrix_at(omega + step*z) / norms[:, None])
-                             for z in directions])
-    except (FloatingPointError, OverflowError, ZeroDivisionError):
-        return False
-    if not np.all(np.isfinite(ring)):
-        return False
-    slope = np.mean(ring / directions)  # step * D'(omega)
-    if not abs(slope) or abs(value) > 1e-3 * abs(slope):
-        return False
-    return np.max(abs(ring - value - slope * directions)) <= .1 * abs(slope)
+    # A nearby second root can bend the determinant across the first
+    # square. Retry only excessive curvature, keeping the same row scales
+    # and requiring an even smaller absolute frequency correction.
+    for radius in (step, step / 4):
+        try:
+            with np.errstate(all='ignore'):
+                ring = np.array([det(matrix_at(omega + radius*z) / norms[:, None])
+                                 for z in directions])
+        except (FloatingPointError, OverflowError, ZeroDivisionError):
+            return False
+        if not np.all(np.isfinite(ring)):
+            return False
+        slope = np.mean(ring / directions)  # radius * D'(omega)
+        if not np.isfinite(slope) or not abs(slope) or abs(value) > 1e-3 * abs(slope):
+            return False
+        if np.max(abs(ring - value - slope * directions)) <= .1 * abs(slope):
+            return True
+    return False
 
 
 def _solve(system, seed, log=None):
