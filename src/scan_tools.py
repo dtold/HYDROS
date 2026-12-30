@@ -1,14 +1,13 @@
 """Parameter grids and continuation of a single HYDROS mode."""
 import numpy as np
 from numpy.polynomial.polynomial import polyfit, polyval
-from scipy.interpolate import InterpolatedUnivariateSpline
+from scipy.interpolate import PchipInterpolator
 
-from dispersion import DR_Solve, DR_point, PlotDR2d, init, wavevector
+from dispersion import DR_Solve, DR_point, PlotDR2d, init, internal_parameters
 
 
 PARAMETER = {'kperp': 1, 'kpar': 2, 'beta': 3, 'tau': 4, 'Tpar_Tperp': 5,
              'eta': 7, 'nb': 8, 'theta': 9, 'k': 10}
-WAVENUMBERS = ('k', 'kpar', 'kperp')
 
 
 def _axis(values, bounds, logarithmic, count):
@@ -19,9 +18,8 @@ def _axis(values, bounds, logarithmic, count):
             return np.asarray(values, dtype=float)
         if len(values) == 1:
             return np.full(count, values[0], dtype=float)
-        # Keep the original cubic interpolation for longer prescribed lists.
-        spline = InterpolatedUnivariateSpline(range(len(values)), values,
-                                             k=min(3, len(values) - 1))
+        # Unconstrained cubic splines can introduce negative physical inputs.
+        spline = PchipInterpolator(range(len(values)), values)
         return spline(np.linspace(0, len(values) - 1, count))
     if logarithmic:
         if min(bounds) <= 0:
@@ -47,8 +45,7 @@ def setup_xarray(scan_list, scan_list2, scan_range, scan_range2, log, log2,
     # A paired 1d scan follows y(x), not a Cartesian product.
     if scan_list[0] > scan_list[-1]:
         scan_list, scan_list2 = scan_list[::-1], scan_list2[::-1]
-    spline = InterpolatedUnivariateSpline(scan_list, scan_list2,
-                                         k=min(3, len(scan_list) - 1))
+    spline = PchipInterpolator(scan_list, scan_list2)
     return x, spline(x)
 
 
@@ -142,7 +139,8 @@ def HYDROS(params, start, scan1, scan2, log=1, method='default',
     print('THIS IS HYDROS v1.0.0')
     if scan_type == 'DR-map':
         w, values = PlotDR2d(params, np=(800, 800), cntr=[1.5, -1.5],
-                             raxis=3., iaxis=3., outfilename=outfilename)
+                             raxis=3., iaxis=3., outfilename=outfilename,
+                             normalization=normalization)
         write_2d_scan('DR2d.log', w.real, w.imag, values)
         return
 
@@ -158,38 +156,22 @@ def HYDROS(params, start, scan1, scan2, log=1, method='default',
     for name in variables:
         if name not in PARAMETER or name in incompatible:
             raise ValueError("Invalid scan variable for this wavevector_mode: " + name)
-    if normalization == 1 and 'beta' in variables:
-        raise ValueError("d_i normalization is not supported for beta scans")
-
-    # Work in internal units throughout continuation. Use the actual first
-    # grid point for the seed, including both axes and any explicit lists.
-    base = list(params)
-    length_scale = np.sqrt(base[3]) if normalization == 1 else 1.
-    for name in WAVENUMBERS:
-        base[PARAMETER[name]] *= length_scale
-    scale = np.array([length_scale if name in WAVENUMBERS else 1.
-                      for name in variables])
-    points = np.column_stack([x] if y is None else [x, y]) * scale
+    # Keep axes in user units; beta and k_parallel can both vary at each point.
+    points = np.column_stack([x] if y is None else [x, y])
 
     def parameters(point):
-        p = base.copy()
+        p = list(params)
         for name, value in zip(variables, point):
             if name == 'nb':
-                if value < 1 or not np.isclose(value, round(value), rtol=0):
+                if not np.isfinite(value) or not np.isclose(value, round(value), rtol=0):
                     raise ValueError("nb must be a positive integer")
                 value = round(value)
             p[PARAMETER[name]] = value
-        return p
+        return internal_parameters(p, normalization)
 
-    def frequency_scale(p):
-        if normalization == 2:
-            return 1.
-        kperp, kpar = wavevector(p)
-        if kpar <= 0 or kperp <= 0:
-            raise ValueError("d_i normalization needs positive kpar and kperp")
-        return kpar
-
-    initial = np.asarray(start, dtype=float) / frequency_scale(parameters(points[0]))
+    # Reject an invalid scan before truncating files or computing a partial result.
+    factors = [parameters(point)[1] for point in points]
+    initial = np.asarray(start, dtype=float) / factors[0]
     depth = 3 if method.endswith('-bt') else 0
     if depth:
         method = method[:-3]
@@ -198,7 +180,7 @@ def HYDROS(params, start, scan1, scan2, log=1, method='default',
 
     def advance(point, history, remaining):
         guess = _predict(history, point, method) if history else initial
-        result = _solve_step(parameters(point), guess, history, scan_options, logfile)
+        result = _solve_step(parameters(point)[0], guess, history, scan_options, logfile)
         if result is not None or not history or not remaining:
             return result
 
@@ -223,7 +205,7 @@ def HYDROS(params, start, scan1, scan2, log=1, method='default',
     dn = np.zeros(len(x), dtype=complex)
     history = []
     with open(outfilename, 'w') as logfile, init_resultfile(scanfilename) as scanfile:
-        init(base, logfile)
+        init(params, logfile)
         for i, point in enumerate(points):
             print('\r Computing index %d/%d.' % (i + 1, len(x)), end='', flush=True)
             print("\nComputing index no.", i + 1, dict(zip(variables, point)), file=logfile)
@@ -240,13 +222,14 @@ def HYDROS(params, start, scan1, scan2, log=1, method='default',
                         points[:i, 1] if y is not None else None)
 
             omega[i], gamma[i], by[i], dn[i] = result
+            omega[i] *= factors[i]
+            gamma[i] *= factors[i]
             if row_start:
                 previous_row_start = point, result
                 history = []
             history = history[-2:] + [(point, result)]
-            factor = frequency_scale(parameters(point))
             write_result_to_scanfile(scanfile, x[i], 0. if y is None else y[i],
-                                     omega[i] * factor, gamma[i] * factor, by[i], dn[i])
+                                     omega[i], gamma[i], by[i], dn[i])
     print("\nScan complete.")
 
 

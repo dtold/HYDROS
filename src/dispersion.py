@@ -29,11 +29,41 @@ def init(params,outfile_obj):
     sqrtpi1j=1j*sqrt(pi)
     warned_Bessel=0.
 
+def _validate(beta, tau, ratio, x, z, gam, eta, nb):
+    for name, value in (("beta", beta), ("tau", tau), ("Tpar_Tperp", ratio),
+                        ("kperp", x), ("kpar", z), ("gam", gam)):
+        if not np.isfinite(value) or value <= 0:
+            raise ValueError(f"{name} must be finite and positive")
+    if not np.isfinite(eta) or eta < 0:
+        raise ValueError("eta must be finite and nonnegative")
+    if not isinstance(nb, (int, np.integer)) or nb < 1:
+        raise ValueError("nb must be a positive integer")
+
+
 def wavevector(params):
     if params[0] == 2:
+        if not 0 < params[9] < 90:
+            raise ValueError("HYDROS requires 0 < theta < 90 degrees")
         angle = params[9] * pi / 180
         return params[10] * np.sin(angle), params[10] * np.cos(angle)
+    if params[0] != 1:
+        raise ValueError("wavevector_mode must be 1 or 2")
     return params[1], params[2]
+
+
+def internal_parameters(params, normalization):
+    """Return a validated copy and the multiplier from internal to user frequency."""
+    if normalization not in (1, 2):
+        raise ValueError("normalization must be 1 or 2")
+    p = list(params)
+    x, z = wavevector(p)
+    _validate(*p[3:6], x, z, *p[6:9])
+    if normalization == 2:
+        return p, 1.
+    # rho_parallel / d_i = sqrt(beta_parallel). eta always uses thermal units.
+    for index in ((1, 2) if p[0] == 1 else (10,)):
+        p[index] *= np.sqrt(p[3])
+    return p, wavevector(p)[1]
 
 
 def init_params(params,silent=False):
@@ -41,6 +71,7 @@ def init_params(params,silent=False):
     first=True
     wavevector_mode=params[0]
     kperp, kpar = wavevector(params)
+    _validate(*params[3:6], kperp, kpar, *params[6:9])
     beta=params[3]
     tau=params[4]
     Tpar_Tperp=params[5]
@@ -197,6 +228,7 @@ def _dispersion_matrix(omega,beta,tau,Tpar_Tperp,kperp,kpar,gam,eta,nb,theta,k):
 
 
 def dispersion_relation_analytical(omega,beta,tau,Tpar_Tperp,kperp,kpar,gam,eta,nb,theta,k):
+    _validate(beta, tau, Tpar_Tperp, kperp, kpar, gam, eta, nb)
     return det(_dispersion_matrix(omega,beta,tau,Tpar_Tperp,kperp,kpar,gam,eta,nb,theta,k))
 
 
@@ -283,8 +315,9 @@ def DR_Solve(params, start):
     return omega.real, omega.imag, by / bz, density / bz, 1, residual
 
 
-def PlotDR2d(params,np=(100,100),cntr=[0,-1],raxis=3.,iaxis=3.,outfilename='output.log'):
+def PlotDR2d(params,np=(100,100),cntr=[0,-1],raxis=3.,iaxis=3.,outfilename='output.log', normalization=2):
     global kperp,beta,nb,theta,first
+    params, factor = internal_parameters(params, normalization)
     outfile=open(outfilename,'w')
     init(params,outfile)
     init_params(params)
@@ -302,7 +335,7 @@ def PlotDR2d(params,np=(100,100),cntr=[0,-1],raxis=3.,iaxis=3.,outfilename='outp
         if (i % np[0])==0:
             print('Computing line ', int(i/np[0])+1, 'of', np[1],file=outfile)
             outfile.flush()
-        DR2d[i] = abs(DR(omega[i],beta,tau,Tpar_Tperp,kperp,kpar,gam,eta,nb,theta,k))
+        DR2d[i] = abs(DR(omega[i]/factor,beta,tau,Tpar_Tperp,kperp,kpar,gam,eta,nb,theta,k))
     outfile.close()
     DRout = DR2d.reshape(np[1], np[0])
 

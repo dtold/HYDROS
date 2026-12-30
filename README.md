@@ -62,7 +62,8 @@ raw determinant. Neither residual by itself identifies the physical branch.
    and gam=5/3 corresponds to adiabatic electrons.
 
 -- eta: A normalized resistivity that can be added to the Ohm's law determining the electric field, which is often
-   used in hybrid-kinetic turbulence codes.
+   used in hybrid-kinetic turbulence codes. In both modes eta is magnetic diffusivity divided by
+   rho_i||^2 Omega_ci. Divide a value in d_i^2 Omega_ci units by parallel beta before supplying it.
 
 -- nb: Maximum number of terms to use in the Bessel sums. The code will automatically truncate the sums when a
    preset accuracy (1e-12 by default) is achieved. When introducing a too low limit, the code will report
@@ -76,11 +77,15 @@ raw determinant. Neither residual by itself identifies the physical branch.
    A setting of 2 corresponds to wavenumbers normalized in rho_i|| units (i.e. thermal gyroradius computed with
    the parallel ion temperature) and frequencies normalized to k_|| * v_ti||. This is the setting the code uses
    internally. With normalization 1, the starting frequency uses the parallel wavenumber at the first scan
-   point. Each output frequency uses the local parallel wavenumber. Use normalization 2 for beta scans.
+   point. Each output frequency, including its imaginary part, uses the local parallel wavenumber.
+   Conversion is pointwise even in beta scans: k rho_i|| = (k d_i) sqrt(beta), and
+   omega/Omega_ci = (kpar rho_i||) omega/(kpar v_ti||). Partial scans return the requested units too.
+   Both components must be positive: the current Landau prescription requires positive kpar, and
+   exact parallel and perpendicular propagation are singular. Use 0 < theta < 90 degrees.
 
 -- scan_type: '1d' follows a single path. '2d' uses a rectangular grid with the first variable varying
    fastest. Each row starts from the first root of the preceding row. 'DR-map' instead writes a raw
-   determinant map in internal units to DR2d.log for a single set of parameters. The map window and
+   determinant map in the selected axis units to DR2d.log for a single set of parameters. The map window and
    resolution are set in src/scan_tools.py.
 
 -- scanvar: Use kperp or kpar in wavevector mode 1, k or theta in mode 2, or beta, tau, Tpar_Tperp,
@@ -95,7 +100,7 @@ raw determinant. Neither residual by itself identifies the physical branch.
 -- log: Set to 1 to use logarithmic spacing, or 0 to use linear spacing of the scan nodes.
 
 -- scan_list1: Overrides scan_range and log. Set nval to the list length to use the exact values;
-   otherwise the code interpolates the list to nval points.
+   otherwise the code uses shape-preserving interpolation to nval points.
 
 The second dimension uses scanvar2, scan_range2, nval2, log2 and scan_list2. In a 2d scan the axes are
 independent. In a 1d scan, two lists of equal length specify paired coordinates. If resampling a paired
