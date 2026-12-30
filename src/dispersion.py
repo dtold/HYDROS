@@ -173,13 +173,14 @@ def _harmonic_error(gs, b, w, p):
         # Even a real omitted resonance can amplify its tiny Bessel weight
         # through w*Z. A lower-half-plane pole can also grow exponentially.
         distance = max(0., (cap + 1)/p - abs(w.real))
-        edge *= max(1., abs(w) / (1 + distance))
-        if distance < -w.imag:
-            edge *= np.exp(w.imag**2 - distance**2)
+        # Bound the reflected part of Z separately: the algebraic
+        # 1/(1+distance) attenuation does not apply to exp(-z**2).
+        reflected = 2*np.sqrt(np.pi)*np.exp(min(w.imag, 0.)**2 - distance**2)
+        edge *= max(1., abs(w) / (1 + distance), abs(w)*reflected)
     return max(abs(1-mass), abs(1-moment), edge)
 
 
-def _matrix(w, beta, tau, A, x, p, gam, eta, gs):
+def _matrix(w, beta, tau, A, x, p, gam, eta, gs, omit=None):
     """Analytical ion response at positive x=kperp*rho and p=kpar*rho.
 
     Reindex shifted terms by their *resonant* harmonic n before adding
@@ -196,6 +197,10 @@ def _matrix(w, beta, tau, A, x, p, gam, eta, gs):
     d0 = gs[1]-gs[0]
     t = n/p
     Y, X = _response(np.r_[w, w-t, w+t])
+    if omit is not None:
+        # Background for the map determinant: set Z_n=0 but keep X_n=1.
+        indices = np.where(omit >= 0, omit, len(n) - omit)
+        Y[indices], X[indices] = 0., 1.
     yp, ym = np.split(Y[1:], 2)
     xp, xm = np.split(X[1:], 2)
     ye, yo = yp+ym, yp-ym
@@ -250,9 +255,57 @@ class _System:
         self.b = self.x**2/(2*self.A)
         self.gs = _bessel_band(self.b, cap)
 
-    def matrix(self, w):
+    def matrix(self, w, omit=None):
         return _matrix(w, self.beta, self.tau, self.A, self.x, self.p,
-                       self.gam, self.eta, self.gs)
+                       self.gam, self.eta, self.gs, omit)
+
+    def map_determinant(self, w, scaled):
+        """Evaluate the determinant without changing the physical matrix."""
+        raw = self.matrix(w)
+        norms = np.hypot.reduce(abs(raw), axis=1)
+        if w.imag < -3:
+            # Separate exponentially amplified harmonics before their
+            # nearly parallel rows lose the subdominant response.
+            cap = len(self.gs) - 2
+            n = np.arange(-cap, cap + 1)
+            z = w - n/self.p
+            large = (w.imag**2 - z.real**2 > 9) & (self.gs[abs(n)] > 0)
+            if np.any(large):
+                self._eliminate_resonance(raw, w, n[large], z[large])
+        return det(raw / norms[:, None] if scaled else raw)
+
+    def _eliminate_resonance(self, raw, w, n, z):
+        """Apply determinant-preserving row operations before summation.
+
+        For each signed n, let v be the contribution proportional to Z_n
+        in row 3. Row 2 then contributes n*v/x, and row 1 contributes
+        -i*b*(Gamma'_r/Gamma_r)*v/x plus a term in the middle entry.
+        Use Gamma'_r/Gamma_r = r/b + u - 1, r = |n|, to cancel these
+        terms analytically even for adjacent resonances at small b.
+        """
+        r, b, x, A = abs(n), self.b, self.x, self.A
+        g = self.gs[r]
+        u = self.gs[r+1] / g
+        c = g * (w - (A-1)/A*z) * (1j*np.sqrt(np.pi)*wofz(z))
+        v = c[:, None] * np.column_stack((
+            2*A*(self.eta*x - 1j*n/x)/self.p,
+            r/b + u - 1,
+            np.full(len(n), -A*self.gam/self.tau)))
+
+        # Eliminate the largest contribution m from both transverse rows.
+        # R2 -= m R3 / x; R1 += i sign(m) R2_original + i b (u_m-1) R3 / x.
+        weights = np.max(abs(v), axis=1)
+        j = np.argmax(weights)
+        if weights[j] < .1*np.max(abs(raw[2])):
+            return  # Large Z alone need not overcome a tiny Bessel weight.
+        m = n[j]
+        # Either sign eliminates m=0. Choose the side of the adjacent pole.
+        sign = np.sign(m) if m else np.sign(w.real)
+        bg = self.matrix(w, omit=n)
+        raw[1] = bg[1] - (m/x)*bg[2] + ((n-m)/x) @ v
+        raw[0] = bg[0] + 1j*sign*bg[1] + 1j*b*(u[j]-1)/x*bg[2]
+        raw[0] -= (1j*(r-sign*n + b*(u-u[j]))/x) @ v
+        raw[0, 1] += 1j*np.sum(c*(2*r*u + b*(u*u-1)))/x
 
     def scaled(self, w):
         invalid = complex(np.nan, np.nan), None, None
@@ -262,7 +315,7 @@ class _System:
             # Exploratory steps can overflow the plasma dispersion function.
             with np.errstate(all='ignore'):
                 raw = self.matrix(w)
-                norms = np.linalg.norm(raw, axis=1)
+                norms = np.hypot.reduce(abs(raw), axis=1)
                 if not np.all(np.isfinite(norms)) or np.any(norms == 0):
                     return invalid
                 scaled = raw / norms[:, None]
@@ -288,23 +341,35 @@ def _local_zero(omega, value, norms, matrix_at):
     # thermal resonance widths away from the candidate.
     step = min(.01, 1e-6 * max(1., abs(omega)))
     directions = np.array([1., 1j, -1., -1j])
-    # A nearby second root can bend the determinant across the first
-    # square. Retry only excessive curvature, keeping the same row scales
-    # and requiring an even smaller absolute frequency correction.
-    for radius in (step, step / 4):
+    # A nearby second root can bend the determinant across the square.
+    # Shrink only for curvature and require a consistent derivative.
+    previous = None
+    for level in range(7):
+        radius = step / 4**level
+        if radius <= 64 * np.spacing(abs(omega)):
+            return False
         try:
             with np.errstate(all='ignore'):
-                ring = np.array([det(matrix_at(omega + radius*z) / norms[:, None])
-                                 for z in directions])
+                probes = np.array([matrix_at(omega + radius*z) / norms[:, None]
+                                   for z in directions])
+                ring = det(probes)
+                # Hadamard scale for roundoff in the sampled determinants.
+                # An absolute floor would reject well-resolved small columns.
+                scale = np.hypot.reduce(abs(probes), axis=1).prod(axis=1).max()
         except (FloatingPointError, OverflowError, ZeroDivisionError):
             return False
-        if not np.all(np.isfinite(ring)):
+        if not np.all(np.isfinite(ring)) or not np.isfinite(scale):
             return False
         slope = np.mean(ring / directions)  # radius * D'(omega)
-        if not np.isfinite(slope) or not abs(slope) or abs(value) > 1e-3 * abs(slope):
+        if not np.isfinite(slope) or abs(slope) <= 64*np.finfo(float).eps*scale:
+            return False
+        if abs(value) > 1e-3 * abs(slope):
+            return False
+        if previous is not None and abs(4*slope - previous) > .1*abs(previous):
             return False
         if np.max(abs(ring - value - slope * directions)) <= .1 * abs(slope):
             return True
+        previous = slope
     return False
 
 
@@ -395,7 +460,7 @@ def dispersion_map(plasma, real, imag, *, scaled=False):
             if w.imag < -20 or _harmonic_error(system.gs, system.b, w, system.p) > 1e-12:
                 values[index] = np.nan
             else:
-                value = system.scaled(w)[0] if scaled else det(system.matrix(w))
+                value = system.map_determinant(w, scaled)
                 values[index] = abs(value) if np.isfinite(value) else np.nan
     return grid, values
 
@@ -431,10 +496,11 @@ DR = dispersion_relation_analytical
 def DR_point(params, x, normalized=False):
     system = _System(internal_parameters(params, 2)[0])
     w = complex(*x)
-    if normalized:
-        residual = system.scaled(w)[0]
-        return abs(residual) if np.isfinite(residual) else np.inf
-    return abs(det(system.matrix(w)))
+    if normalized and w.imag < -20:
+        return np.inf
+    with np.errstate(all='ignore'):
+        value = system.map_determinant(w, normalized)
+    return abs(value) if np.isfinite(value) else np.inf
 
 
 def DR_Solve(params, start):

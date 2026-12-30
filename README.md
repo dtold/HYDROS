@@ -116,7 +116,9 @@ ratios (NaN), not a failed frequency. The sixth return value is the complex
 raw determinant. A local check probes the determinant in four directions with fixed row scales.
 It rejects unresolved slopes or a large estimated frequency correction, including flat, nearly
 singular regions. When only the curvature is too large, a nearby second root may be the cause.
-HYDROS retries once at one quarter of the probe radius, with the same acceptance criteria.
+HYDROS can quarter the probe radius up to six times. The derivative must remain
+consistent, the change must exceed a roundoff estimate, and the allowed frequency
+correction shrinks with the radius.
 This checks for a resolved simple zero, not the identity of the physical branch.
 
 ## Python API
@@ -168,7 +170,9 @@ Use `matrix` for independent evaluations.
   the cap except for trailing Bessel weights that underflow to zero. Missing Bessel
   mass, second moment and edge weights, including possible resonance enhancement,
   enter the 1e-12 tail check. This is an indicator, not a frequency error bound.
-  Increase `nb` to check resolution. `start` is [real frequency, signed growth].
+  Increase `nb` to check resolution. Compare weak growth or damping separately:
+  agreement in the real frequency can hide an unresolved rate.
+  `start` is [real frequency, signed growth].
 - `scan_type` is `1d`, `2d` or `DR-map`. The first variable varies fastest in
   a 2D grid. Each row starts from the first root of the preceding row.
 - `scanvar` may be an active wavevector coordinate, `beta`, `tau`, `Tpar_Tperp`,
@@ -225,7 +229,12 @@ The default is the raw determinant; `--scaled` uses row normalization.
 The default 101 × 101 window spans [0, 3] and [−3, 0] in internal units,
 converted to the selected units. Explicit bounds always use the selected units.
 An unresolved harmonic band, an internal growth rate below −20 or a nonfinite
-evaluation gives a masked sample. A minimum on the map is **not** a confirmed root.
+evaluation gives a masked sample. Strongly damped resonances can make matrix
+rows nearly proportional. Maps separate the amplified harmonic contributions
+before taking the determinant; the scaled map still uses the original row norms.
+Taking `det(matrix(...))` directly can lose precision in this regime. Use
+`--scaled` if the raw magnitude overflows. Finite map values are not error
+estimates, and a minimum on the map is **not** a confirmed root.
 The standalone viewer also accepts legacy three-column maps without metadata,
 assuming normalization 2 and a raw determinant.
 

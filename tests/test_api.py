@@ -43,14 +43,16 @@ def test_plasma_requires_real_scalars(beta):
 
 
 @pytest.mark.parametrize("normalization", [1, 2])
-@pytest.mark.parametrize("seed, omega_ci, by_over_bx", [
-    (1.581252, .015812526055134142, -1j),
-    (1.581247, .015812465994560630, 1j),
+@pytest.mark.parametrize("k, seed, omega_ci, by_over_bx", [
+    (.01, 1.581252, .015812526055134142, -1j),
+    (.01, 1.581247, .015812465994560630, 1j),
+    (.008, 1.581211, .012649689920359067, -1j),
+    (.008, 1.581208, .012649665328487224, 1j),
 ])
-def test_close_circular_modes(normalization, seed, omega_ci, by_over_bx):
-    # Fig. 2 at k d_i = .01. The 80-digit shifted sums resolve two
-    # opposite polarizations only 6e-8 Omega_ci apart. Beta_parallel = 1.
-    p = hydros.Plasma(k=.01, theta=.0001, Tpar_Tperp=.25, normalization=normalization)
+def test_close_circular_modes(normalization, k, seed, omega_ci, by_over_bx):
+    # Fig. 2 and a longer wavelength. The 80-digit shifted sums resolve
+    # opposite polarizations separated by at most 6.01e-8 Omega_ci.
+    p = hydros.Plasma(k=k, theta=.0001, Tpar_Tperp=.25, normalization=normalization)
     angle = np.deg2rad(p.theta)
     kpar_rho = p.k * np.cos(angle)
     root = hydros.solve(p, seed * kpar_rho if normalization == 1 else seed)
@@ -109,6 +111,17 @@ def test_omitted_real_resonance_needs_more_harmonics():
     assert abs(resolved.frequency - 6e8) > 1
 
 
+def test_weak_damping_needs_eighth_harmonic():
+    p = hydros.Plasma(kperp=.1, kpar=1e-8, beta=.0001562996648382649, nb=7)
+    short = hydros.solve(p, 8e8)
+    assert not short.success and short.harmonic_error > 1e-12
+    for cap in (8, 32):
+        root = hydros.solve(replace(p, nb=cap), 8e8)
+        assert root.success
+        # Compare the rate itself, not just the complex frequency.
+        assert root.frequency.imag == pytest.approx(-.000209274612, rel=1e-3)
+
+
 def test_named_scan_and_point_frequency_units():
     p = hydros.Plasma(k=.1, theta=60., beta=.25, normalization=1, nb=64)
     mode = hydros.solve(p, .05)
@@ -125,3 +138,29 @@ def test_unresolved_map_cells_are_masked_without_losing_valid_samples():
     _, magnitude = hydros.dispersion_map(p, [0., 1.], [-19., 0.])
     assert np.isnan(magnitude[0]).all()
     assert np.isfinite(magnitude[1]).all()
+
+
+@pytest.mark.parametrize("settings, wr, raw, scaled", [
+    (dict(kperp=.1), 10., 2.47545021419e55, 3.17325406590e-35),
+    (dict(kperp=.0001), 10., 2.50218644210e46, 8.82648777014e-50),
+    # Between harmonics, the closest one need not have the largest weight.
+    (dict(kperp=.0001), 15.2, 8.52223265290e24, 2.11560569515e-36),
+    (dict(kperp=1e-8), 5., 6.11137773888e47, 5.60451069184e-24),
+    (dict(kperp=.1, beta=.3, eta=.04, Tpar_Tperp=.7, tau=.8, gam=5/3), 10.,
+     7.06116999822e55, 5.49227193067e-35),
+])
+def test_deep_map_resonance(settings, wr, raw, scaled):
+    # Shifted harmonic sums at 120–145 digits. Direct double-precision
+    # determinants of the assembled matrix lose the subdominant rows.
+    p = hydros.Plasma(kpar=.1, nb=90, **settings)
+    for normalize, reference in [(False, raw), (True, scaled)]:
+        _, values = hydros.dispersion_map(p, [-wr, wr], [-8.], scaled=normalize)
+        np.testing.assert_allclose(values, reference, rtol=1e-8, atol=0)
+
+
+def test_scaled_map_survives_overflow_of_raw_determinant():
+    p = hydros.Plasma(kperp=.1, kpar=.1, nb=90)
+    _, raw = hydros.dispersion_map(p, [0.], [-19.])
+    _, scaled = hydros.dispersion_map(p, [0.], [-19.], scaled=True)
+    assert np.isnan(raw[0, 0])
+    assert scaled[0, 0] == pytest.approx(.31465113551524, abs=1e-12)
