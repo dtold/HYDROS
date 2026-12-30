@@ -139,6 +139,31 @@ def test_backtracking_near_marginal_stability(beta, perpendicular, start, end, s
     np.testing.assert_allclose(coarse.frequency, fine.frequency[::16], atol=1e-11, rtol=0)
 
 
+def test_dubart_low_beta_proton_cyclotron_scan():
+    # Dubart et al. (2023), Fig. 1b: start at the parallel marginal point.
+    A = 10**(12/19)
+    theta = .0001
+    kc = (A - 1) / np.sqrt(A)
+    wc = (A - 1) / A
+    kpar = np.linspace(kc, .05*kc, 161)
+    k = kpar / np.cos(np.deg2rad(theta))
+    plasma = hydros.Plasma(beta=.01, Tpar_Tperp=1/A, k=k[0], theta=theta, normalization=1)
+    track = hydros.scan(plasma, wc, 'k', k, method='predict-bt')
+    assert track.complete, (track.failure, track.failed_point)
+    assert track.frequency[0] == pytest.approx(wc, rel=0, abs=1e-10)
+    # The other circular polarization has the opposite sign.
+    np.testing.assert_allclose(np.tan(np.deg2rad(theta))*track.by_over_bz, 1j, atol=1e-6)
+
+    # Reference: solve A-1-w-K² + (A*w-A+1)*Z((w-1)/s)/s = 0, s = K*sqrt(beta).
+    # Allow half a grid step for the peak location and interpolation error at half height.
+    growth = track.frequency.imag
+    peak = np.argmax(growth)
+    assert kpar[peak] == pytest.approx(1.40834217, abs=(kpar[0] - kpar[1])/2)
+    assert growth[peak] == pytest.approx(.00290687439, rel=2e-4)
+    upper = np.interp(growth[peak]/2, growth[:peak+1], kpar[:peak+1])
+    assert upper == pytest.approx(1.53351738, rel=2e-4)
+
+
 def test_converged_harmonic_scan_can_have_a_stationary_root(tmp_path):
     data = scan(tmp_path, scanvar='nb', scan_range=(64, 128), k=.05)
     np.testing.assert_allclose(data[:, 0], [64, 96, 128])

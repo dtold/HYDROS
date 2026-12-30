@@ -162,6 +162,53 @@ for the completed prefix. On failure check `failed_point` and `failure`. Only th
 low-level `DR` and `DR_Solve` interfaces export a last matrix for existing clients.
 Use `matrix` for independent evaluations.
 
+### Example: low-beta proton-cyclotron instability
+
+[Dubart et al. (2023), Sec. III A](https://doi.org/10.1063/5.0176376) used the
+proton-cyclotron growth curve to choose a spatial resolution for their simulations.
+They reported difficulty computing growth rates for $\beta_{i\parallel}<1$.
+This example uses one point from their Fig. 1b grid, not their original scan settings.
+
+At small wavenumber the two circularly polarized branches have nearly the same
+frequency. To select the unstable branch, **start at marginal stability and scan
+toward smaller wavenumbers**. For a bi-Maxwellian ion population, zero resistivity
+and parallel propagation, let $A=T_\perp/T_\parallel>1$, $K=k_\parallel d_i$
+and $w=\omega/\Omega_i$. The resonant term vanishes when $Aw=A-1$, leaving
+$K^2=A-1-w$. The marginal point is therefore
+
+$$
+K_c = \frac{A-1}{\sqrt{A}}, \qquad w_c = \frac{A-1}{A}, \qquad \mathrm{Im}\,w_c=0.
+$$
+
+HYDROS requires a nonzero angle, so use the parallel result as a seed at
+0.0001°. In normalization 1, `k` is the magnitude $K/\cos\theta$ and
+`Tpar_Tperp` is the **inverse** of $A$.
+
+```python
+import numpy as np
+from hydros import Plasma, scan
+
+A = 10**(12/19)  # approximately 4.28, from the logarithmic grid in Appendix A
+theta = 0.0001
+Kc = (A - 1) / np.sqrt(A)
+wc = (A - 1) / A
+K = np.linspace(Kc, 0.05*Kc, 161)
+k = K / np.cos(np.deg2rad(theta))
+plasma = Plasma(beta=0.01, Tpar_Tperp=1/A, k=k[0], theta=theta, normalization=1)
+track = scan(plasma, wc, "k", k, method="predict-bt")
+if not track.complete:
+    raise RuntimeError((track.failed_point, track.failure))
+
+growth = track.frequency.imag
+peak = np.argmax(growth)
+# K decreases, so the first half-height crossing is on the high-K side.
+K_half = np.interp(growth[peak]/2, growth[:peak+1], K[:peak+1])
+print(K[peak], growth[peak], K_half)
+```
+
+On this grid the maximum sampled growth is $\gamma/\Omega_i \approx 0.002907$
+at $K \approx 1.407$. The upper half-height crossing is at $K \approx 1.5334$.
+
 ## Input reference
 
 - `wavevector_mode=1`: supply `kperp` and `kpar`. Mode 2 uses magnitude `k` and
@@ -249,4 +296,4 @@ The standalone viewer also accepts legacy three-column maps without metadata,
 assuming normalization 2 and a raw determinant.
 
 Finally, if there are any further questions about aspects not covered in this brief manual, do not hesitate to send
-an e-mail to dtold &AT& ipp.mpg.de.
+an e-mail to daniel.told AT ipp.mpg.de.
