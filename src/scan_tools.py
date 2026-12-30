@@ -310,7 +310,7 @@ def validate_tracking(start, method, options):
 def track(plasma, start, grid, method, options, log):
     validate_tracking(start, method, options)
     names, points, width = grid
-    depth = 5 if method.endswith('-bt') else 0
+    depth = 7 if method.endswith('-bt') else 0
 
     def advance(point, history, remaining):
         state = _at(plasma, names, point)

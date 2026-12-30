@@ -201,7 +201,7 @@ Use `matrix` for independent evaluations.
 - Append `-bt` last, for example `predict-ldr-bt`, to try intermediate points
   before wider searches. This bisects failed steps and also refines changes
   above 10% in k∥ρᵢ∥ or complex frequency in either convention (frequency
-  magnitude floor 1e-3 in each). At the fifth subdivision, a still-large
+  magnitude floor 1e-3 in each). At the seventh subdivision, a still-large
   jump is rejected rather than used as the starting point of the next step.
   Intermediate points never enter the requested grid.
   `radius` sets the largest ring search radius relative to the predicted frequency;

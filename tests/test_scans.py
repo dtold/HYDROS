@@ -116,10 +116,27 @@ def test_backtracking_between_rows_keeps_the_requested_grid(tmp_path):
 
 
 def test_backtracking_stops_and_keeps_only_completed_points(tmp_path):
+    # Even the finest allowed step exceeds this polarization tolerance.
     partial = scan(tmp_path, nval=2, method='predict-bt', radius=0.,
-                   dev_limit=.01, expect_success=False)
+                   dev_limit=.001, expect_success=False)
     assert partial.shape == (1, 8)
     assert partial[0, 0] == pytest.approx(.05)
+
+
+@pytest.mark.parametrize("beta, perpendicular, start, end, seed, rate", [
+    (10., 25/3, .152011278, .1475, .012j, .00248199935),
+    (6., 10., .470526316, .488947368, .002j, -.00107502889),
+], ids=["oblique-firehose", "mirror"])
+def test_backtracking_near_marginal_stability(beta, perpendicular, start, end, seed, rate):
+    # Fig. 7 spacing: the firehose growth rate drops steeply and the
+    # mirror branch crosses into damping just beyond the visible panel.
+    plasma = hydros.Plasma(k=start, theta=45., beta=beta, tau=beta,
+                           Tpar_Tperp=beta/perpendicular, normalization=1, nb=64)
+    coarse = hydros.scan(plasma, seed, 'k', [start, end], method='predict-bt')
+    fine = hydros.scan(plasma, seed, 'k', np.linspace(start, end, 17), method='predict-bt')
+    assert coarse.complete and fine.complete
+    assert coarse.frequency[-1] == pytest.approx(1j * rate, abs=1e-10)
+    np.testing.assert_allclose(coarse.frequency, fine.frequency[::16], atol=1e-11, rtol=0)
 
 
 def test_converged_harmonic_scan_can_have_a_stationary_root(tmp_path):
