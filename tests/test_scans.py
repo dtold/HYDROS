@@ -1,10 +1,12 @@
-"""Small end-to-end runs using the public input and output formats."""
+"""End-to-end scans through the Python API and command line."""
 from pathlib import Path
 import subprocess
 import sys
 
 import numpy as np
 import pytest
+
+import hydros
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -133,3 +135,61 @@ def test_split_does_not_silently_change_to_a_different_damped_mode(tmp_path):
                    expect_success=False)
     assert partial[-1, 0] == pytest.approx(8/3)
     assert partial[-1, 3] > 0
+
+
+def test_near_parallel_beta_scan_preserves_magnetic_helicity():
+    plasma = hydros.Plasma(k=.001, theta=.01, beta=4., Tpar_Tperp=4., tau=4., nb=64)
+    seed = .0005625 + .35355j
+    coarse = hydros.scan(plasma, seed, 'beta', [4., 4.25, 4.5], method='predict-bt')
+    fine = hydros.scan(plasma, seed, 'beta', np.linspace(4., 4.5, 17), method='predict-bt')
+    assert coarse.complete, (coarse.failure, coarse.failed_point)
+    assert fine.complete, (fine.failure, fine.failed_point)
+    # k dot dB = 0. Both circular modes have almost the same growth rate,
+    # but their dBy/dBx have opposite imaginary parts.
+    by_over_bx = -np.tan(np.deg2rad(plasma.theta)) * coarse.by_over_bz
+    np.testing.assert_allclose(by_over_bx, 1j, atol=.01)
+    np.testing.assert_allclose(coarse.frequency, fine.frequency[::8], rtol=2e-7, atol=1e-10)
+
+
+@pytest.mark.parametrize('normalization', [1, 2])
+@pytest.mark.parametrize('k_start, k_end, seed, endpoint', [
+    (.5, .75, 17.4, .92829120 - .0295936088j),
+    (3., 4.5, 2.04 - .046j, 1.25049297 - .47111763j),
+], ids=['fast', 'kinetic-alfven'])
+def test_coarse_scan_follows_the_refined_branch(normalization, k_start, k_end, seed, endpoint):
+    # At beta=1 both wavevector units coincide. Convert the thermal seed
+    # and compare the two grids at the endpoint in cyclotron units.
+    plasma = hydros.Plasma(k=k_start, theta=85., nb=192, normalization=normalization)
+    cosine = np.cos(np.deg2rad(plasma.theta))
+    start = seed * k_start * cosine if normalization == 1 else seed
+    coarse = hydros.scan(plasma, start, 'k', [k_start, k_end], method='predict-bt')
+    fine = hydros.scan(plasma, start, 'k', np.linspace(k_start, k_end, 17), method='predict-bt')
+    assert coarse.complete, (coarse.failure, coarse.failed_point)
+    assert fine.complete, (fine.failure, fine.failed_point)
+    factor = 1. if normalization == 1 else k_end * cosine
+    coarse_end = coarse.frequency[-1] * factor
+    fine_end = fine.frequency[-1] * factor
+    np.testing.assert_allclose(coarse_end, fine_end, rtol=2e-7, atol=1e-10)
+    np.testing.assert_allclose(fine_end, endpoint, rtol=2e-7, atol=1e-10)
+
+
+@pytest.mark.parametrize('k_end', [3., 3.000001], ids=['repeated', 'nearly-repeated'])
+def test_lower_damping_option_keeps_the_local_branch(k_end):
+    plasma = hydros.Plasma(k=3., theta=85., beta=.2, nb=192)
+    seed = 2.4 - 2j
+    unbiased = hydros.scan(plasma, seed, 'k', [3., k_end], method='predict-bt')
+    biased = hydros.scan(plasma, seed, 'k', [3., k_end], method='predict-ldr-bt')
+    assert unbiased.complete, (unbiased.failure, unbiased.failed_point)
+    assert biased.complete, (biased.failure, biased.failed_point)
+    np.testing.assert_allclose(unbiased.frequency, 2.49488725 - 2.22757821j, atol=1e-6)
+    np.testing.assert_allclose(biased.frequency, unbiased.frequency, rtol=2e-7, atol=1e-10)
+
+
+@pytest.mark.parametrize("count", [3, 76])
+def test_generic_scan_stays_on_fifth_bernstein_branch(count):
+    plasma = hydros.Plasma(k=5., theta=89.999, normalization=1, nb=64)
+    track = hydros.scan(plasma, 5.45, 'k', np.linspace(5., 1.25, count), method='predict-bt')
+    assert track.complete, (track.failure, track.failed_point)
+    # In cyclotron units this branch approaches the fifth harmonic from above.
+    np.testing.assert_array_less(5., track.frequency.real)
+    np.testing.assert_array_less(track.frequency.real, 6.)

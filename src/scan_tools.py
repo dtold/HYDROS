@@ -91,15 +91,44 @@ class ScanResult:
                                 by.real, by.imag, dn.real, dn.imag))
 
 
+@dataclass(frozen=True)
+class _Step:
+    """An internal root and its own geometry, including at a midpoint."""
+    point: np.ndarray
+    root: dr.Root
+    kperp: float
+    kpar: float
+
+    @property
+    def cyclotron(self):
+        return self.root.frequency * self.kpar
+
+    def ambiguous(self):
+        return replace(self, root=replace(self.root, status="ambiguous branch"))
+
+    def local_to(self, prior):
+        # A small jump in thermal units alone can hide a resonance crossing.
+        old = prior.root.frequency
+        return (abs(self.root.frequency - old) <= .1 * max(1e-3, abs(old))
+                and abs(self.cyclotron - prior.cyclotron) <= .1 * max(1e-3, abs(prior.cyclotron))
+                and abs(self.kpar - prior.kpar) <= .1 * prior.kpar)
+
+    def fields(self):
+        # k.B = 0. Scale all four components by kperp instead of dividing
+        # by a small number when the transverse wave is nearly parallel.
+        by, bz, dn = self.root.polarization
+        x = self.kperp
+        v = np.array([-self.kpar*bz, x*by, x*bz, x*dn])
+        return v / np.hypot.reduce(abs(v))
+
+
 def _predict(history, target, method):
-    guess = history[-1][1].frequency
+    guess = history[-1].root.frequency
     if method.startswith('predict') and len(history) > 1:
-        x = [point[0] for point, result in history]
+        x = [step.point[0] for step in history]
         if len(set(x)) == len(x):
-            values = [result.frequency for point, result in history]
+            values = [step.root.frequency for step in history]
             guess = polyval(target[0], polyfit(x, values, len(x) - 1))
-    if 'ldr' in method and guess.imag < 0:
-        guess = complex(guess.real, .75 * guess.imag)
     return guess
 
 
@@ -112,22 +141,23 @@ def _log_change(a, b):
 
 
 def _overlap(result, previous):
-    return min(1., abs(np.vdot(result.polarization, previous.polarization)))
+    return min(1., abs(np.vdot(result.fields(), previous.fields())))
 
 
-def _continuous(result, previous, dev_limit, cp_limit):
+def _continuous(step, prior, dev_limit, cp_limit):
+    result, previous = step.root, prior.root
     w, old = result.frequency, previous.frequency
     if abs(w - old) > max(1e-3, .75 * max(abs(w), abs(old))):
         return False
     if _log_change(max(abs(w), 1e-3), max(abs(old), 1e-3)) > dev_limit:
         return False
-    overlap = _overlap(result, previous)
+    overlap = _overlap(step, prior)
     if overlap < .5:
         return False
     # Compare full vectors through a pole of the ratios, or on a
     # nonpropagating branch. Never compare undefined (NaN) ratios.
     if (not result.ratios_valid or not previous.ratios_valid or
-            max(abs(w.real), abs(old.real)) < 1e-3):
+            max(abs(w.real), abs(old.real)) < 1e-10):
         return overlap >= .99
     for a, b in ((result.by_over_bz, previous.by_over_bz),
                  (result.density_over_bz, previous.density_over_bz)):
@@ -138,30 +168,45 @@ def _continuous(result, previous, dev_limit, cp_limit):
     return True
 
 
-def _solve_step(system, guess, history, options, log, allow_rings):
+def _solve_step(system, point, guess, previous, options, log, method, remaining):
     radius, dev_limit, cp_limit = options
-    previous = history[-1][1] if history else None
 
     def attempt(seed):
         if log is not None:
             print("start (internal) =", seed, file=log)
         result = dr._solve(system, seed, log)
-        if result.success and previous and not _continuous(result, previous, dev_limit, cp_limit):
+        step = _Step(point, result, system.x, system.p)
+        # At maximum refinement both halves must still be local. A bad
+        # first half would otherwise become the anchor for the second half.
+        if result.success and previous and (
+                not _continuous(step, previous, dev_limit, cp_limit)
+                or (not remaining and method.endswith('-bt') and not step.local_to(previous))):
             if log is not None:
                 print("Rejected discontinuous root:", result.frequency, file=log)
-            return replace(result, status="ambiguous branch")
-        return result
+            return step.ambiguous()
+        return step
 
     result = attempt(guess)
-    if result.success or not previous:
+    if not previous or result.root.success:
         return result, 'primary'
-    if guess != previous.frequency:
-        retry = attempt(previous.frequency)
-        if retry.success:
-            return retry, 'previous'
-        if retry.status == 'ambiguous branch':
+
+    # At nearly perpendicular propagation a Bernstein frequency stays
+    # close to n*Omega_ci, not to the previous thermal frequency.
+    seeds = [(previous.cyclotron/system.p, 'cyclotron'),
+             (previous.root.frequency, 'previous')]
+    if 'ldr' in method and guess.imag < 0:
+        seeds.append((complex(guess.real, .75*guess.imag), 'ldr'))
+    tried = {guess}
+    for seed, kind in seeds:
+        if seed in tried:
+            continue
+        tried.add(seed)
+        retry = attempt(seed)
+        if retry.root.success:
+            return retry, kind
+        if retry.root.status == 'ambiguous branch':
             result = retry
-    if not radius or not allow_rings:
+    if not radius or remaining:
         return result, 'failed'
 
     directions = np.exp(1j * np.arange(-4, 4) * np.pi / 4)
@@ -170,9 +215,9 @@ def _solve_step(system, guess, history, options, log, allow_rings):
         scores = np.array([abs(system.scaled(w)[0]) for w in trials])
         if np.any(np.isfinite(scores)):
             retry = attempt(trials[np.nanargmin(scores)])
-            if retry.success:
+            if retry.root.success:
                 return retry, 'ring'
-            if retry.status == 'ambiguous branch':
+            if retry.root.status == 'ambiguous branch':
                 result = retry
     return result, 'failed'
 
@@ -234,22 +279,21 @@ def validate_tracking(start, method, options):
 def track(plasma, start, grid, method, options, log):
     validate_tracking(start, method, options)
     names, points, width = grid
-    depth = 3 if method.endswith('-bt') else 0
+    depth = 5 if method.endswith('-bt') else 0
 
     def advance(point, history, remaining):
         params, factor = _at(plasma, names, point).internal()
+        prior = history[-1] if history else None
+        if prior and np.array_equal(prior.point, point):
+            return prior, 'primary', factor
+        system = dr._System(params)
         guess = _predict(history, point, method) if history else start/factor
-        result, kind = _solve_step(dr._System(params), guess, history, options,
-                                   log, allow_rings=not remaining)
-        if not history or not remaining:
-            return result, kind, factor
-        # A large jump can pass all local tests on a different branch,
-        # even with excellent polarization overlap. Prefer shorter steps.
-        old = history[-1][1].frequency
-        if result.success and abs(result.frequency - old) <= .1 * max(1e-3, abs(old)):
+        result, kind = _solve_step(system, point, guess, prior, options, log,
+                                   method, remaining)
+        if not prior or not remaining or (result.root.success and result.local_to(prior)):
             return result, kind, factor
 
-        previous = history[-1][0]
+        previous = prior.point
         middle = (previous + point) / 2
         if 'nb' in names:
             axis = names.index('nb')
@@ -259,14 +303,14 @@ def track(plasma, start, grid, method, options, log):
         if log is not None:
             print("Backtracking via", middle, "to", point, file=log)
         intermediate, _, _ = advance(middle, history, remaining - 1)
-        if not intermediate.success:
-            if result.success:
-                result = replace(result, status="ambiguous branch")
+        if not intermediate.root.success:
+            if result.root.success:
+                result = result.ambiguous()
             return result, 'failed', factor
-        retry, _, _ = advance(point, history[-2:] + [(middle, intermediate)], remaining - 1)
-        if result.success and retry.success:
+        retry, _, _ = advance(point, history[-2:] + [intermediate], remaining - 1)
+        if result.root.success and retry.root.success:
             if log is not None:
-                print("Coarse and refined candidates:", result.frequency, retry.frequency, file=log)
+                print("Coarse and refined candidates:", result.root.frequency, retry.root.frequency, file=log)
             return retry, 'refined', factor
         return retry, 'backtrack', factor
 
@@ -278,18 +322,20 @@ def track(plasma, start, grid, method, options, log):
         if i and i % width == 0:
             # Seed vertically from the previous row's first point.
             history = [previous_row_start]
-        result, kind, factor = advance(point, history, depth)
+        step, kind, factor = advance(point, history, depth)
+        result = step.root
         if not result.success:
             failure, failed_point = result.status, tuple(point)
             if log is not None:
                 print("Error: Lost root at", point, failure, file=log)
             break
-        overlaps.append(_overlap(result, history[-1][1]) if history else np.nan)
+        overlaps.append(_overlap(step, history[-1]) if history else np.nan)
         if i % width == 0:
-            previous_row_start = point, result
+            previous_row_start = step
             history = []
         # Predictor history always uses internal units, including beta scans.
-        history = history[-2:] + [(point, result)]
+        if not history or step is not history[-1]:
+            history = history[-2:] + [step]
         roots.append(replace(result, frequency=result.frequency*factor,
                              normalization=plasma.normalization))
         tracking.append(kind)

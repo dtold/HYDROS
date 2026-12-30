@@ -177,23 +177,30 @@ Use `matrix` for independent evaluations.
   `scan_list2`. Two lists on a 1D path specify pairs, not a Cartesian product.
   Resampling a paired path requires strictly monotone first coordinates; the
   second variable is interpolated as a function of the first.
-- `method='default'` starts from the previous frequency. `predict` extrapolates
-  from up to three prior points on the same row. The `-ldr` suffix reduces only
-  a damped prediction's magnitude by 25%. A local polish can retry near misses.
+- `method='default'` starts from the previous thermal frequency. `predict`
+  extrapolates from up to three prior points on the same row. A repeated point
+  reuses its root. If the prediction fails, HYDROS tries the previous frequency
+  in cyclotron units (useful near a Bernstein harmonic) and in thermal units.
+  The `-ldr` suffix adds a fallback seed with 25% less damping; it never
+  biases an already successful prediction or reduces growth.
 - Append `-bt` last, for example `predict-ldr-bt`, to try intermediate points
-  before wider searches. This bisects failed steps and also refines jumps above
-  10% of the previous complex frequency magnitude (floor 1e-3 in internal units).
-  Maximum depth is three. Intermediate points never enter the requested grid.
+  before wider searches. This bisects failed steps and also refines changes
+  above 10% in k∥ρᵢ∥ or complex frequency in either convention (frequency
+  magnitude floor 1e-3 in each). At the fifth subdivision, a still-large
+  jump is rejected rather than used as the starting point of the next step.
+  Intermediate points never enter the requested grid.
   `radius` sets the largest ring search radius relative to the predicted frequency;
-  zero disables rings. JSON `tracking` distinguishes primary, previous-seed,
-  ring, backtracked and refined points. Inspect recoveries: no predictor can
+  zero disables rings. JSON `tracking` identifies the successful seed or
+  refinement. Inspect recoveries: no predictor can
   guarantee a unique branch. Refine and reverse sensitive sections of a scan.
 - `dev_limit` limits changes in complex-frequency and field-ratio magnitudes in
   decades. `cp_limit` limits phase changes in turns. The tracker also compares
-  complex-frequency jumps and phase-independent overlap of unit polarizations.
+  complex-frequency jumps and phase-independent overlap of the full fields.
+  For this comparison only, it restores dBx = −(k∥/k⊥) dBz at each point
+  before normalizing (dBx, dBy, dBz, dn). The exported polarization is unchanged.
   It requires overlap ≥ 0.5 and rejects jumps exceeding the larger of 1e-3
   and 75% of the larger frequency magnitude. When both real frequencies are
-  below 1e-3 in magnitude or field ratios are unreliable, it requires overlap
+  below 1e-10 in thermal units or field ratios are unreliable, it requires overlap
   ≥ 0.99 in place of ratio tests. A branch split can require separate seeds
   for the two propagation directions.
 - `resultfile` and `logfile` select scan and log filenames; the defaults are
